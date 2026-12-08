@@ -251,7 +251,6 @@ Commands:
   setup-kubeconfig     Save private client access: --k3s or --from FILE [--force].
   check                Check schedulable nodes against TON CPU, memory, disk, and pressure prerequisites.
   install              Install or upgrade operator and retain a local launch evidence bundle.
-  bootstrap-baremetal  Prepare key prerequisites: Longhorn+Vault on bare-metal, local StorageClass+Vault on k3d.
   start                Ensure VictoriaLogs/metrics, start TON fleet, archive launch evidence, and wait for completed MyTonCtrl bootstrap.
   upgrade              Upgrade changed MyTonCtrl/TON images from tonnode-values.yaml and wait for rollout.
   prometheus start     Create/update password-protected Prometheus, start background port-forward, and print credentials.
@@ -18736,8 +18735,8 @@ run_install() {
   local install_ready_timeout
 
   if is_true "$FORCE_BAREMETAL_BOOTSTRAP"; then
-    echo "[install] Operator-only install: FORCE_BAREMETAL_BOOTSTRAP enables Longhorn/Vault bootstrap in 'kubeton start' or 'kubeton bootstrap-baremetal'."
-    echo "[install] Export FORCE_BAREMETAL_BOOTSTRAP=true or repeat the prefix on that command; an install-only prefix does not carry over."
+    echo "[install] Operator-only install: 'kubeton start' handles Longhorn/Vault bootstrap."
+    echo "[install] Export FORCE_BAREMETAL_BOOTSTRAP=true or repeat the prefix on 'kubeton start'; an install-only prefix does not carry over."
   fi
 
   install_ready_timeout="$(trim_whitespace "${KUBETON_INSTALL_READY_TIMEOUT_SECONDS:-600}")"
@@ -23358,7 +23357,7 @@ ensure_main_wallet_longhorn_ready() {
 
   if ! kubectl -n "$LONGHORN_NAMESPACE" get daemonset longhorn-manager >/dev/null 2>&1; then
     echo "Error: storage class '${storage_class}' uses Longhorn, but daemonset ${LONGHORN_NAMESPACE}/longhorn-manager is missing." >&2
-    echo "Run './kubeton bootstrap-baremetal' or fix Longhorn before running main-wallet." >&2
+    echo "Restore Longhorn on this cluster before retrying main-wallet." >&2
     return 1
   fi
 

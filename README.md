@@ -203,7 +203,7 @@ For private workers or a DMZ, also complete the
 
 Run `kubectl`, Helm and `kubeton` as the same user against the same cluster.
 kubeton selects one kubeconfig and exports it to its kubectl and Helm subprocesses.
-`./kubeton status`, `./kubeton check` and `./kubeton bootstrap-baremetal` need
+`./kubeton status` and `./kubeton check` need
 working Kubernetes access before they can inspect pods, StorageClasses or nodes.
 Installation/bootstrap also requires permission to manage cluster resources,
 including CRDs and RBAC.
@@ -225,8 +225,8 @@ shell, or add it to your shell startup configuration.
 For a client on a VPN workstation, use a VPN-reachable API server address with
 a matching TLS certificate; `127.0.0.1` refers to the client machine.
 
-After these commands succeed, run `./kubeton check` and, if needed,
-`./kubeton bootstrap-baremetal` from the downloaded bundle directory.
+After these commands succeed, run `./kubeton check` from the downloaded bundle
+directory.
 An `error loading config file ... permission denied` means the StorageClass
 query could not run; it does not establish that `local-path` is missing.
 If access succeeds but the configured class is absent, provision that storage
@@ -257,7 +257,6 @@ bundle, then run setup as your normal user from the bundle directory:
 ./kubeton setup-kubeconfig --k3s
 ./kubeton cluster-info
 ./kubeton check
-./kubeton bootstrap-baremetal
 ./kubeton status
 ```
 
@@ -359,20 +358,20 @@ ls -1 values.yaml operator-values.yaml tonnode-values.yaml kubeton
 
 ### Longhorn and Vault bootstrap
 
-Longhorn does not need to be installed before `./kubeton install` on bare metal.
-`install` installs or updates the TON operator and waits for its Deployment;
-`start` prepares the storage/key-management dependencies before deploying TON.
+On bare-metal Kubernetes or k3s, run `check`, `install`, then `start`.
+`install` installs or updates the TON operator and waits for its Deployment.
+`start` automatically prepares Longhorn and Vault before deploying TON when
+automatic bootstrap is enabled. Prepare the worker and data StorageClass
+prerequisites before running these commands.
 
 | Cluster | What `kubeton start` bootstraps |
 | --- | --- |
 | Bare metal (Kubernetes or k3s) | Longhorn, encrypted StorageClass `encrypted-sc`, Vault, its Transit key and TON credentials. Existing healthy Longhorn is reused. |
-| Local k3d | Vault and a local StorageClass fallback; Longhorn is skipped. This fallback does not provide Longhorn disk encryption. |
 | GKE | Opt in with `FORCE_BAREMETAL_BOOTSTRAP=true`: selected Ubuntu/COS worker dependencies, Longhorn, `encrypted-sc`, Vault, Transit key and TON credentials. |
 | Other cloud | Prepare the dependencies yourself or explicitly opt in with `FORCE_BAREMETAL_BOOTSTRAP=true`; host packages remain administrator-managed. |
 
 `AUTO_BAREMETAL_BOOTSTRAP` defaults to `true`; setting it to `false` disables
 automatic bootstrap even when `FORCE_BAREMETAL_BOOTSTRAP=true`.
-To prepare dependencies separately, use `./kubeton bootstrap-baremetal`.
 
 The command `FORCE_BAREMETAL_BOOTSTRAP=true ./kubeton install` still installs
 only the operator. The prefix also applies only to that one command; export it
@@ -495,8 +494,8 @@ such as a `DiskPressure` node is reported and excluded when other compatible
 nodes exist.
 
 `kubeton install` runs the same read-only gate before Helm is invoked.
-`kubeton start` and `kubeton bootstrap-baremetal` run it before Longhorn is
-installed. For a fresh Longhorn install using the default selector, kubeton
+`kubeton start` runs it before Longhorn is installed. For a fresh Longhorn
+install using the default selector, kubeton
 marks only selected compatible nodes with its managed
 `ton.ton.org/kubeton-prereq=ready` label and adds that label to the Longhorn and
 TON selectors, including Longhorn's system-managed CSI DaemonSet selector. This
@@ -1738,7 +1737,7 @@ If you intentionally set `tonNode.resources.requests.cpu: 15000m`, also export
 `KUBETON_CHECK_MIN_CPU=15` in the shell running kubeton. The CPU requirement is
 the larger of the request and `KUBETON_CHECK_MIN_CPU` (default `16`); reducing
 the request alone leaves the 16-core check in place. Keep this export for
-`check`, `install`, `bootstrap-baremetal` and `start`. Bootstrap consumes more
+`check`, `install` and `start`. Bootstrap consumes more
 resources, so the nodes must still have enough free CPU after Longhorn, Vault
 and logging are running.
 
@@ -1932,8 +1931,6 @@ Repeat them when opening a new Cloud Shell session; kubeton does not save
 these settings or read them from a `.env` file. Both bootstrap flags must be
 `true`: `AUTO_BAREMETAL_BOOTSTRAP=false` disables automatic bootstrap even
 when `FORCE_BAREMETAL_BOOTSTRAP=true`.
-If you prefer to prepare Longhorn and Vault before installing the operator,
-run `./kubeton bootstrap-baremetal` after `check` and before `install`.
 Prefixing only `install` with `FORCE_BAREMETAL_BOOTSTRAP=true` neither installs
 these dependencies nor enables bootstrap for a later unprefixed `start`.
 
@@ -1989,8 +1986,7 @@ configuration. These checks surface installation failures; they do not imply
 that arbitrary GKE configurations are guaranteed to work.
 
 For **existing** Longhorn/Vault installations, keep their StorageClass names,
-Vault Transit key and credentials. Prepare the credentials described below,
-omit `bootstrap-baremetal`, and leave
+Vault Transit key and credentials. Prepare the credentials described below and leave
 `FORCE_BAREMETAL_BOOTSTRAP=false` unless you intend kubeton to manage those
 dependencies. A healthy existing Longhorn deployment is reused without an
 automatic Helm upgrade; kubeton does not automatically change selectors on
@@ -2303,7 +2299,10 @@ cd charts/ton-k8s-operator
 ./kubeton start
 ```
 
-On k3d, `./kubeton start` automatically bootstraps Vault and StorageClass `encrypted-sc` (local fallback) if missing.
+On k3d, `./kubeton start` prepares Vault and the local `encrypted-sc`
+StorageClass if needed. This local fallback uses Vault to encrypt key bundles
+and provides no Longhorn disk encryption. To exercise prerequisite setup
+separately on your development cluster, run `./kubeton bootstrap-baremetal`.
 
 Verify:
 

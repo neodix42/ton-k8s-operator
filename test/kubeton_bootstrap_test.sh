@@ -18,6 +18,9 @@ assert_failure() {
   [[ "$rc" == 23 ]] || fail "expected exit 23, got $rc: $*"
 }
 
+"$kubeton" help >"$test_dir/help.out"
+assert_absent 'bootstrap-baremetal' "$test_dir/help.out"
+
 for failed_step in none host-prereqs longhorn engine-execution crypto storage-class vault init transit; do
   (
     source "$kubeton"
@@ -120,7 +123,7 @@ done
   kubectl() { [[ "$*" == *'rollout status deployment/ton-k8s-operator-controller-manager'* ]] || fail 'unexpected install kubectl'; }
   run_install >"$test_dir/install.out"
   assert_contains 'Operator-only install' "$test_dir/install.out"
-  assert_contains "'kubeton start' or 'kubeton bootstrap-baremetal'" "$test_dir/install.out"
+  assert_contains "'kubeton start' handles Longhorn/Vault bootstrap" "$test_dir/install.out"
   assert_contains 'an install-only prefix does not carry over' "$test_dir/install.out"
 )
 
