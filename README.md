@@ -356,6 +356,29 @@ ls -1 values.yaml operator-values.yaml tonnode-values.yaml kubeton
 ./kubeton backup-keys
 ```
 
+### Bash Tab completion
+
+Run this from the bundle directory in your interactive Bash shell.
+
+```bash
+source <(./kubeton completion bash)
+```
+
+Type `./kubeton wa` and press **Tab** to complete `wallet`. Press **Tab** again
+after the space to list its subcommands. Completion also suggests options such
+as `./kubeton logs expose --public-host` and completes local file and directory
+paths where supported.
+
+To enable completion in future Bash sessions, save the script and source it
+from `~/.bashrc`.
+
+```bash
+mkdir -p ~/.local/share/kubeton
+./kubeton completion bash > ~/.local/share/kubeton/completion.bash
+# Add this line once to ~/.bashrc:
+source ~/.local/share/kubeton/completion.bash
+```
+
 ### Longhorn and Vault bootstrap
 
 On bare-metal Kubernetes or k3s, run `check`, `install`, then `start`.

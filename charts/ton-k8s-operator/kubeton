@@ -248,6 +248,7 @@ Usage:
   kubeton <command>
 
 Commands:
+  completion bash     Print Bash Tab completion. Enable with: source <(./kubeton completion bash)
   cluster-info         Identify the selected Kubernetes distribution, server version, context and kubeconfig.
   setup-kubeconfig     Save private client access: --k3s or --from FILE [--force].
   check                Check schedulable nodes against TON CPU, memory, disk, and pressure prerequisites.
@@ -280,6 +281,92 @@ Commands:
 Environment overrides:
   See README.md section "Environment overrides".
 EOF
+}
+
+run_completion() {
+  if (( $# != 1 )) || [[ "$1" != bash ]]; then
+    echo 'Usage: kubeton completion bash' >&2
+    return 1
+  fi
+
+  cat <<'BASH_COMPLETION'
+_kubeton_complete() {
+  local cur="${2-${COMP_WORDS[COMP_CWORD]:-}}" command="${COMP_WORDS[1]:-}" subcommand="${COMP_WORDS[2]:-}"
+  local choices="" path_kind="" first_arg=2 max_paths=0 positionals=0
+  local value_pending="" option word i
+  local -A used=()
+  COMPREPLY=()
+
+  case "$COMP_CWORD:$command:$subcommand" in
+    1:*)
+      choices='add backup-fleet backup-keys check cluster-info completion del drop exec exec-mtc grafana help install logs prometheus purge recreate restore-fleet restore-keys setup-kubeconfig start status stop uninstall upgrade verify wallet --help -h'
+      ;;
+    2:completion:*) choices=bash ;;
+    2:grafana:*|2:prometheus:*) choices='start stop' ;;
+    2:wallet:*|2:main-wallet:*) choices='create deploy activate send collect show export help --help -h' ;;
+    3:wallet:show|3:main-wallet:show) choices=balance ;;
+    2:logs:*) choices=expose ;;
+    *:logs:expose) choices='--port --public-host'; first_arg=3 ;;
+    *:setup-kubeconfig:*) choices='--from --k3s --force' ;;
+    *:backup-keys:*) max_paths=1 ;;
+    *:backup-fleet:*) choices=--passphrase-file; max_paths=1 ;;
+    *:restore-fleet:*)
+      choices='--passphrase-file --storage-class --bundle-storage-class --node-selector --public-ips --bootstrap'
+      max_paths=1
+      ;;
+    *:restore-keys:*) choices=--to-node; max_paths=2 ;;
+    3:recreate:*) max_paths=1; first_arg=3 ;;
+    *:wallet:send|*:main-wallet:send)
+      [[ "$cur" == -* ]] && (( COMP_CWORD >= 5 )) || return 0
+      choices=-n
+      first_arg=3
+      ;;
+    *) return 0 ;;
+  esac
+
+  for (( i=first_arg; i<COMP_CWORD; i++ )); do
+    word="${COMP_WORDS[i]}"
+    if [[ -n "$value_pending" ]]; then
+      value_pending=""
+    elif [[ "$word" == -* ]]; then
+      used["$word"]=1
+      case "$word" in
+        --from|--passphrase-file|--public-ips) value_pending=file ;;
+        --port|--public-host|--to-node|--storage-class|--bundle-storage-class|--node-selector) value_pending=literal ;;
+      esac
+    else
+      positionals=$((positionals + 1))
+    fi
+  done
+
+  if [[ "$value_pending" == file ]]; then
+    path_kind=-f
+  elif [[ "$value_pending" == literal ]]; then
+    return 0
+  elif [[ "$cur" != -* ]] && (( positionals < max_paths )); then
+    # restore-keys also accepts a directory as its complete, one-argument form.
+    if [[ "$command" != restore-keys || "$positionals" == 0 || ! -d "${COMP_WORDS[2]}" ]]; then
+      path_kind=-d
+    fi
+  fi
+  if [[ -n "$path_kind" ]]; then
+    compopt -o filenames 2>/dev/null || true
+    mapfile -t COMPREPLY < <(compgen "$path_kind" -- "$cur")
+    return 0
+  fi
+
+  while IFS= read -r option; do
+    [[ -n "${used[$option]:-}" ]] && continue
+    if [[ "$command" == setup-kubeconfig && ( "$option" == --from || "$option" == --k3s ) ]] \
+      && [[ -n "${used[--from]:-}${used[--k3s]:-}" ]]; then
+      continue
+    fi
+    COMPREPLY+=("$option")
+  done < <(compgen -W "$choices" -- "$cur")
+}
+
+complete -F _kubeton_complete kubeton ./kubeton
+BASH_COMPLETION
 }
 
 require_bin() {
@@ -24427,6 +24514,7 @@ main() {
   shift || true
 
   case "$command" in
+    completion) run_completion "$@"; return $? ;;
     setup-kubeconfig) run_setup_kubeconfig "$@"; return $? ;;
     cluster-info|check|install|bootstrap-baremetal|start|upgrade|prometheus|grafana|add|del|recreate|backup-keys|restore-keys|backup-fleet|restore-fleet|wallet|main-wallet|stop|drop|uninstall|purge|verify|status|logs|exec|exec-mtc)
       configure_kubernetes_access || return 1

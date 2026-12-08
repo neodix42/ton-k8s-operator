@@ -64,6 +64,7 @@ test: manifests generate fmt vet setup-envtest test-kubeton ## Run tests.
 .PHONY: test-kubeton
 test-kubeton: ## Run kubeton CLI shell tests.
 	python3 test/upgrade_scripts_test.py
+	bash test/kubeton_completion_test.sh
 	python3 test/kubeton_cluster_access_test.py
 	bash test/kubeton_bootstrap_test.sh
 	python3 test/kubeton_gke_prerequisites_test.py
