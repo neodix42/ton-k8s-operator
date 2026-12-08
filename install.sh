@@ -90,7 +90,8 @@ a) Review default values files:
    # helper script for common TON fleet operations
    ./kubeton help
 
-b) Check node prerequisites, then install the operator:
+b) Check cluster access and node prerequisites, then install the operator:
+   ./kubeton cluster-info
    ./kubeton check
    ./kubeton install
 

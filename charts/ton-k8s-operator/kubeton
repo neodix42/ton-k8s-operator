@@ -247,6 +247,8 @@ Usage:
   kubeton <command>
 
 Commands:
+  cluster-info         Identify the selected Kubernetes distribution, server version, context and kubeconfig.
+  setup-kubeconfig     Save private client access: --k3s or --from FILE [--force].
   check                Check schedulable nodes against TON CPU, memory, disk, and pressure prerequisites.
   install              Install or upgrade operator and retain a local launch evidence bundle.
   bootstrap-baremetal  Prepare key prerequisites: Longhorn+Vault on bare-metal, local StorageClass+Vault on k3d.
@@ -287,6 +289,198 @@ require_bin() {
     exit 1
   fi
 }
+
+kubeton_managed_kubeconfig() {
+  printf '%s' "${KUBETON_KUBECONFIG:-${KUBETON_CONFIG_DIR:-$HOME/.kube/kubeton}/config}"
+}
+
+# This runs only for CLI commands, never while sourcing the helper. Exporting
+# one selection keeps the bundled k3s kubectl and upstream Helm on the same API.
+configure_kubernetes_access() {
+  local managed standard k3s_config
+  managed="$(kubeton_managed_kubeconfig)"
+  standard="${KUBETON_DEFAULT_KUBECONFIG:-$HOME/.kube/config}"
+  k3s_config="${KUBETON_K3S_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
+  KUBETON_KUBECONFIG_SOURCE="client default"
+  if [[ -n "${KUBECONFIG:-}" ]]; then
+    # Preserve Kubernetes' merge semantics, including missing optional files.
+    KUBETON_KUBECONFIG_SOURCE="KUBECONFIG"
+  elif [[ -n "${KUBETON_KUBECONFIG:-}" || -e "$managed" || -L "$managed" ]]; then
+    if [[ ! -f "$managed" || ! -r "$managed" ]]; then
+      echo "Error: selected kubeton kubeconfig is missing or unreadable: $managed" >&2
+      return 1
+    fi
+    export KUBECONFIG="$managed"
+    KUBETON_KUBECONFIG_SOURCE="kubeton managed configuration"
+  elif [[ -e "$standard" || -L "$standard" ]]; then
+    if [[ ! -f "$standard" || ! -r "$standard" ]]; then
+      echo "Error: standard kubeconfig is unreadable: $standard" >&2
+      return 1
+    fi
+    export KUBECONFIG="$standard"
+    KUBETON_KUBECONFIG_SOURCE="standard user configuration"
+  elif [[ -r "$k3s_config" && -f "$k3s_config" ]]; then
+    export KUBECONFIG="$k3s_config"
+    KUBETON_KUBECONFIG_SOURCE="local k3s configuration"
+  fi
+  [[ -z "${KUBECONFIG:-}" ]] || export KUBECONFIG
+}
+
+run_cluster_info() {
+  require_bin kubectl
+  require_bin python3
+  if (( $# )); then
+    echo "Error: usage: kubeton cluster-info" >&2
+    return 1
+  fi
+  local context version_json server_version distribution="Kubernetes"
+  printf 'kubectl: %s\n' "$(command -v kubectl)"
+  printf 'Kubeconfig source: %s\n' "${KUBETON_KUBECONFIG_SOURCE:-client default}"
+  printf 'Kubeconfig: %s\n' "${KUBECONFIG:-client default}"
+  context="$(kubectl config current-context 2>/dev/null || true)"
+  printf 'Context: %s\n' "${context:-unknown}"
+  if ! version_json="$(kubectl get --raw=/version --request-timeout=10s)"; then
+    echo 'Distribution: unknown (API query failed)'
+    echo 'Error: cannot identify the selected Kubernetes server.' >&2
+    node_check_print_kubernetes_access_hint
+    return 1
+  fi
+  if ! server_version="$(python3 -c '
+import json, sys
+try:
+    version = json.load(sys.stdin).get("gitVersion")
+    if not isinstance(version, str) or not version.startswith("v"):
+        raise ValueError()
+except (ValueError, AttributeError):
+    sys.exit(1)
+print(version)
+' <<<"$version_json")"; then
+    echo 'Distribution: unknown (invalid server version)'
+    echo 'Error: the Kubernetes server returned no valid gitVersion.' >&2
+    return 1
+  fi
+  if [[ "$server_version" == *+k3s* || "$server_version" == *-k3s* ]]; then
+    distribution="k3s"
+  fi
+  printf 'Distribution: %s\n' "$distribution"
+  printf 'Server version: %s\n' "$server_version"
+  if [[ "$context" == k3d-* ]]; then
+    echo 'Profile: k3d local development'
+  fi
+}
+
+run_setup_kubeconfig() (
+  local source="" from_k3s=false force=false destination parent temporary="" ancestor chart_root
+  local selected_context="" selected_server=""
+  while (( $# )); do
+    case "$1" in
+      --k3s)
+        [[ -z "$source" ]] || { echo 'Error: choose either --k3s or --from FILE.' >&2; return 1; }
+        source="${KUBETON_K3S_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
+        from_k3s=true
+        shift
+        ;;
+      --from)
+        [[ -z "$source" && $# -ge 2 && -n "$2" ]] || { echo 'Error: --from requires one kubeconfig file.' >&2; return 1; }
+        source="$2"
+        shift 2
+        ;;
+      --force) force=true; shift ;;
+      *) echo 'Error: usage: kubeton setup-kubeconfig --k3s | --from FILE [--force]' >&2; return 1 ;;
+    esac
+  done
+  [[ -n "$source" ]] || { echo 'Error: usage: kubeton setup-kubeconfig --k3s | --from FILE [--force]' >&2; return 1; }
+  require_bin kubectl
+  destination="$(kubeton_managed_kubeconfig)"
+  parent="$(dirname -- "$destination")"
+  if [[ -L "$destination" || -L "$parent" ]]; then
+    echo 'Error: kubeconfig destination and its directory must not be symlinks.' >&2
+    return 1
+  fi
+  ancestor="$parent"
+  while [[ "$ancestor" != / && "$ancestor" != . ]]; do
+    if [[ -L "$ancestor" ]]; then
+      echo "Error: kubeconfig directory must not have symlink parents: $ancestor" >&2
+      return 1
+    fi
+    ancestor="$(dirname -- "$ancestor")"
+  done
+  if [[ -e "$destination" && "$force" != true ]]; then
+    echo "Error: kubeconfig already exists: $destination; use --force to replace it." >&2
+    return 1
+  fi
+  if [[ -e "$destination" && ! -f "$destination" ]]; then
+    echo "Error: kubeconfig destination is not a regular file: $destination" >&2
+    return 1
+  fi
+  umask 077
+  mkdir -p -- "$parent" || return 1
+  if [[ ! -d "$parent" || ! -O "$parent" ]]; then
+    echo "Error: kubeconfig directory must be owned by the current user: $parent" >&2
+    return 1
+  fi
+  # Never publish credentials in a chart/bundle that may later be packaged.
+  parent="$(cd "$parent" && pwd -P)"
+  destination="$parent/$(basename -- "$destination")"
+  chart_root="$(cd "$CHART_DIR" && pwd -P)" || return 1
+  if [[ "$destination" == "$chart_root/"* ]]; then
+    echo 'Error: store kubeconfig outside the chart/bundle directory.' >&2
+    return 1
+  fi
+  local directory_mode
+  directory_mode="$(stat -c '%a' "$parent")" || return 1
+  if (( (8#$directory_mode & 0077) != 0 )); then
+    echo "Error: kubeconfig directory must be private (mode 700): $parent" >&2
+    return 1
+  fi
+  temporary="$(mktemp "$parent/.kubeconfig.XXXXXX")" || return 1
+  trap 'rm -f -- "$temporary"' EXIT
+  chmod 600 "$temporary" || return 1
+  if [[ -r "$source" && -f "$source" ]]; then
+    if ! kubectl --kubeconfig "$source" config view --raw --flatten >"$temporary"; then
+      echo "Error: could not read kubeconfig: $source" >&2
+      return 1
+    fi
+  elif [[ "$from_k3s" == true ]]; then
+    require_bin sudo
+    # The generated k3s admin configuration embeds its certificates and keys.
+    # Elevate only the file read and parse the private copy as the current user.
+    echo 'Reading the k3s administrator kubeconfig with sudo for this setup only.' >&2
+    if ! sudo -- /bin/cat -- "$source" >"$temporary"; then
+      echo "Error: could not read k3s kubeconfig: $source" >&2
+      return 1
+    fi
+  else
+    echo "Error: kubeconfig source is missing or unreadable: $source" >&2
+    return 1
+  fi
+  if [[ ! -s "$temporary" ]] \
+    || ! selected_context="$(kubectl --kubeconfig "$temporary" config current-context)" \
+    || [[ -z "$(trim_whitespace "$selected_context")" ]] \
+    || ! selected_server="$(kubectl --kubeconfig "$temporary" config view --minify -o 'jsonpath={.clusters[0].cluster.server}')" \
+    || [[ -z "$(trim_whitespace "$selected_server")" ]]; then
+    echo 'Error: kubeconfig needs a valid current context and server; previous configuration was preserved.' >&2
+    return 1
+  fi
+  # A concurrent setup must not replace a configuration without --force.
+  if [[ -L "$destination" || ( -e "$destination" && "$force" != true ) ]]; then
+    echo 'Error: kubeconfig destination changed during setup; retry explicitly.' >&2
+    return 1
+  fi
+  if [[ "$force" == true ]]; then
+    mv -fT -- "$temporary" "$destination" || return 1
+  else
+    # Hard-link creation is atomic and cannot replace a concurrently created file.
+    ln -T -- "$temporary" "$destination" || return 1
+    rm -f -- "$temporary"
+  fi
+  trap - EXIT
+  printf 'Saved private kubeconfig: %s\n' "$destination"
+  echo 'Subsequent kubeton commands use this file for both kubectl and Helm.'
+  if [[ -n "${KUBECONFIG:-}" ]]; then
+    echo 'An exported KUBECONFIG takes precedence; unset it to use the saved configuration.'
+  fi
+)
 
 helm_upgrade_supports_force_conflicts() {
   local help_output
@@ -2114,6 +2308,7 @@ list_storage_class_default_rows() {
 node_check_print_kubernetes_access_hint() {
   echo "Verify Kubernetes access as the same user with 'kubectl get nodes' and 'kubectl get storageclass'." >&2
   echo "Check KUBECONFIG, kubeconfig file permissions, API connectivity, and Kubernetes authorization before retrying." >&2
+  echo "For local k3s access, run './kubeton setup-kubeconfig --k3s' once, then retry without sudo." >&2
 }
 
 # Match the operator's selection order when the configured data StorageClass is
@@ -8231,10 +8426,15 @@ ensure_namespace_not_terminating() {
 }
 
 cluster_is_baremetal() {
-  local provider_ids compact
-  provider_ids="$(kubectl get nodes -o jsonpath='{range .items[*]}{.spec.providerID}{"\n"}{end}')"
-  compact="$(printf '%s' "$provider_ids" | tr -d '[:space:]')"
-  [[ -z "$compact" ]]
+  local provider_ids provider
+  if ! provider_ids="$(kubectl get nodes -o jsonpath='{range .items[*]}{.spec.providerID}{"\n"}{end}')"; then
+    return 1
+  fi
+  while IFS= read -r provider; do
+    provider="$(trim_whitespace "$provider")"
+    case "$provider" in ''|k3s://*) ;; *) return 1 ;; esac
+  done <<<"$provider_ids"
+  return 0
 }
 
 cluster_is_k3d() {
@@ -24052,6 +24252,16 @@ main() {
   shift || true
 
   case "$command" in
+    setup-kubeconfig) run_setup_kubeconfig "$@"; return $? ;;
+    cluster-info|check|install|bootstrap-baremetal|start|upgrade|prometheus|grafana|add|del|recreate|backup-keys|restore-keys|backup-fleet|restore-fleet|wallet|main-wallet|stop|drop|uninstall|purge|verify|status|logs|exec|exec-mtc)
+      configure_kubernetes_access || return 1
+      ;;
+  esac
+
+  case "$command" in
+    cluster-info)
+      run_cluster_info "$@"
+      ;;
     check)
       run_check "$@"
       ;;

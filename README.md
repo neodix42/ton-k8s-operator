@@ -201,7 +201,8 @@ For private workers or a DMZ, also complete the
 
 ### Access to the production Kubernetes cluster
 
-Run `kubectl`, Helm and `kubeton` as the same user with the same `KUBECONFIG`.
+Run `kubectl`, Helm and `kubeton` as the same user against the same cluster.
+kubeton selects one kubeconfig and exports it to its kubectl and Helm subprocesses.
 `./kubeton status`, `./kubeton check` and `./kubeton bootstrap-baremetal` need
 working Kubernetes access before they can inspect pods, StorageClasses or nodes.
 Installation/bootstrap also requires permission to manage cluster resources,
@@ -232,6 +233,86 @@ If access succeeds but the configured class is absent, provision that storage
 backend or select an existing class in `tonnode-values.yaml` before retrying.
 Select your production data StorageClass with
 `tonNode.storage.storageClassName`; `local-path` is the chart's default name.
+
+### Kubernetes and k3s support
+
+kubeton supports an existing Kubernetes control plane or an existing k3s
+cluster. Identify the selected cluster with:
+
+```bash
+./kubeton cluster-info
+```
+
+This reports the client/configuration source, context, server version and
+distribution. Detection uses the selected API server's version: a version such
+as `v1.37.3+k3s1` identifies k3s. A locally installed k3s client can also connect
+to a different Kubernetes cluster; the client binary alone is not used to
+identify that remote cluster. k3d is reported separately as a local development
+environment.
+
+**For a k3s server where kubectl currently requires sudo**, download the release
+bundle, then run setup as your normal user from the bundle directory:
+
+```bash
+./kubeton setup-kubeconfig --k3s
+./kubeton cluster-info
+./kubeton check
+./kubeton bootstrap-baremetal
+./kubeton status
+```
+
+The setup reads `/etc/rancher/k3s/k3s.yaml`, requesting `sudo` only when that
+file is unreadable. It saves a private, user-owned kubeconfig at
+`~/.kube/kubeton/config` (directory mode `700`, file mode `600`). Subsequent
+kubeton commands automatically use it with both kubectl and Helm, without
+running the whole utility as root. Existing kubeconfig files are preserved;
+replacing the managed copy requires `--force`.
+
+For a kubeconfig supplied by another cluster administrator, import it instead:
+
+```bash
+./kubeton setup-kubeconfig --from /path/to/production-kubeconfig.yaml
+./kubeton cluster-info
+```
+
+The import embeds referenced certificates and keys. If your kubeconfig uses a
+relative path to a credential plugin, use its original file via `KUBECONFIG`
+or specify an absolute plugin path before importing. Use a trusted config.
+The k3s admin configuration grants cluster administrator access.
+See [k3s cluster access](https://docs.k3s.io/cluster-access).
+
+Configuration selection uses this order:
+
+1. An explicitly exported `KUBECONFIG`, including a merged file list.
+2. An explicit `KUBETON_KUBECONFIG`, or an existing managed `~/.kube/kubeton/config`.
+3. An existing user `~/.kube/config`.
+4. A readable local k3s kubeconfig.
+5. The installed client's default configuration.
+
+An explicit selection takes precedence over automatic detection. If an old
+`KUBECONFIG` still points at an unreadable file after setup, select the managed
+copy with `export KUBECONFIG="$HOME/.kube/kubeton/config"`. This export also
+lets standalone `kubectl` and Helm commands use the same configuration;
+kubeton cannot change the environment of your parent shell.
+
+`KUBETON_CONFIG_DIR` changes the managed configuration directory;
+`KUBETON_KUBECONFIG` selects a specific file, and
+`KUBETON_K3S_KUBECONFIG` selects a non-default k3s source path. A client on a
+VPN workstation needs a server address reachable over the VPN, with a matching
+TLS certificate. A copied configuration using `127.0.0.1` is intended for use
+on the k3s server itself.
+
+Refresh the managed copy after the source credentials or certificates change:
+
+```bash
+./kubeton setup-kubeconfig --k3s --force
+```
+
+Bare-metal k3s uses the production Longhorn/Vault bootstrap. Nodes with
+`k3s://` provider IDs are eligible for that existing non-cloud bootstrap path;
+nodes with external cloud provider IDs retain the cloud opt-in behavior. Host
+storage prerequisites still apply. k3s is not treated as the k3d development
+environment and does not receive its local-storage fallback.
 
 ## Production Deployment
 
@@ -267,6 +348,7 @@ ls -1 values.yaml operator-values.yaml tonnode-values.yaml kubeton
 
 # helper script for common fleet operations
 ./kubeton help
+./kubeton cluster-info
 ./kubeton check
 ./kubeton install
 ./kubeton start
@@ -283,7 +365,7 @@ Longhorn does not need to be installed before `./kubeton install` on bare metal.
 
 | Cluster | What `kubeton start` bootstraps |
 | --- | --- |
-| Bare metal | Longhorn, encrypted StorageClass `encrypted-sc`, Vault, its Transit key and TON credentials. Existing healthy Longhorn is reused. |
+| Bare metal (Kubernetes or k3s) | Longhorn, encrypted StorageClass `encrypted-sc`, Vault, its Transit key and TON credentials. Existing healthy Longhorn is reused. |
 | Local k3d | Vault and a local StorageClass fallback; Longhorn is skipped. This fallback does not provide Longhorn disk encryption. |
 | GKE | Opt in with `FORCE_BAREMETAL_BOOTSTRAP=true`: selected Ubuntu/COS worker dependencies, Longhorn, `encrypted-sc`, Vault, Transit key and TON credentials. |
 | Other cloud | Prepare the dependencies yourself or explicitly opt in with `FORCE_BAREMETAL_BOOTSTRAP=true`; host packages remain administrator-managed. |
@@ -2112,49 +2194,6 @@ If you use `local-path` StorageClass:
 - If an explicit `kubeton uninstall` or `kubeton drop` can record a TON PVC's immutable PV/PVC identity but cannot prove its local-path owning node, it clears that *unmounted PVC object's* finalizers so the claim cannot block teardown. It does not guess at the host directory or force-delete the PV; the unresolved storage record remains in the ledger and the command exits non-zero for manual reconciliation. The provisioner may independently honor a `Delete` reclaim policy after the PVC is removed, but kubeton does not claim that unverified host data was purged. A PVC with no durable identity record, or one still referenced by any pod, is never force-deleted.
 - `LOCAL_PATH_PROVISIONER_ROOT` is only needed for the optional wildcard fallback. `KUBETON_LOCAL_PATH_PATTERN_CLEANUP=true` may remove old, untracked directories by PVC-name pattern and is appropriate only in an isolated kubeton-owned cluster. Unknown historical directories without a PVC/PV or cleanup ledger cannot be safely attributed by default.
 - set `KUBETON_LOCAL_PATH_CLEANUP=false` to opt out of host cleanup. Local-path PVs then remain as an unresolved ledger item (and uninstall exits non-zero) rather than silently deleting unverified host data; CSI PV retry records are still retained. The ledger is stored in `kube-system` by default, because it is an authorization boundary for privileged node cleanup. The invoking identity needs read/write/delete access to that ConfigMap. Use `KUBETON_LOCAL_PATH_CLEANUP_LEDGER_NAME` and `KUBETON_LOCAL_PATH_CLEANUP_LEDGER_NAMESPACE` only when you need fixed ConfigMap placement for auditing or RBAC; choose an existing admin-only namespace that `kubeton uninstall` does not remove.
-
-</details>
-
-## Optional client configuration troubleshooting
-
-<details>
-<summary>kubectl unexpectedly selects a k3s kubeconfig</summary>
-
-An error mentioning `/etc/rancher/k3s/k3s.yaml` comes from the selected
-`kubectl` client or its kubeconfig settings. The operator does not require k3s
-or select that path, and the release installer does not install k3s. Updating
-the operator bundle does not replace the host's Kubernetes client or its
-configuration. If `kubectl get nodes` produces the same warning by itself,
-resolve that client/configuration issue before running kubeton.
-
-On Linux, inspect which client and configuration your shell selects:
-
-```bash
-type -a kubectl
-readlink -f "$(type -P kubectl)"
-printf 'KUBECONFIG=%s\n' "${KUBECONFIG:-<unset; client default>}"
-systemctl is-active k3s k3s-agent
-```
-
-If the executable resolves to `k3s`, it is the bundled k3s client, which uses
-the k3s kubeconfig by default. An explicitly set `KUBECONFIG` can also select
-that file. Inactive services do not rule out an installed client. These checks
-identify the selected software and configuration; determining who installed
-it requires the host's provisioning or administrator records.
-
-Select a readable kubeconfig for your intended production cluster as described
-in [Access to the production Kubernetes cluster](#access-to-the-production-kubernetes-cluster).
-Setting `KUBECONFIG` selects the cluster for both kubectl and Helm. When another
-client is needed, have the host administrator install the upstream `kubectl`
-and ensure its executable is selected through `PATH`.
-
-If listing pods fails, `kubeton status` returns an error. `No TON pods found.`
-is reserved for a successful query with no matching pods.
-
-If you intentionally use an existing k3s cluster, its administrator can provide
-appropriate access; see [k3s cluster access](https://docs.k3s.io/cluster-access).
-This is optional distribution-specific troubleshooting, not a production
-installation step.
 
 </details>
 
