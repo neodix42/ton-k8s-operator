@@ -2,6 +2,9 @@
 
 ## TL;DR
 
+Install **Helm 3** on the machine running these commands and complete the
+[prerequisites](#prerequisites) first. Verify Helm is available with `helm version`.
+
 Bootstrap a local installation bundle from a pinned release for your existing
 Kubernetes cluster:
 
@@ -186,13 +189,14 @@ Kubernetes `OOMKilled` events. Disable `debug.jemalloc.enabled` and apply
 For deployment to an existing Kubernetes cluster:
 
 - `kubectl` configured to access the target cluster
-- Helm 3
+- Helm 3 installed locally (`helm version`); required by `install.sh` to download the chart
 - Bash, Python 3, OpenSSL and `tar`
 - `curl` or `wget` to download the installer
 
 ## Production Deployment
 
-Bootstrap a local installation bundle from a pinned release:
+After installing the [prerequisites](#prerequisites), including **Helm 3**,
+bootstrap a local installation bundle from a pinned release:
 
 ```bash
 wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.17/install.sh" | bash

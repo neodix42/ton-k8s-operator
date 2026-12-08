@@ -158,10 +158,15 @@ repository, temporary = map(pathlib.Path, sys.argv[1:])
 fixture = temporary / "deadline-process"
 binary = fixture / "bin"
 binary.mkdir(parents=True)
-(binary / "python3").write_text('#!/bin/sh\nprintf "https-start\\n" >> "$FIXTURE_EVENTS"\nexec sleep 5\n')
+(binary / "python3").write_text('''#!/bin/sh
+printf "https-start\\n" >> "$FIXTURE_EVENTS"
+printf "101\\n" > "$FIXTURE_CLOCK"
+exec sleep 5
+''')
 (binary / "kubectl").write_text('''#!/bin/sh
 if [ "$FIXTURE_SLOW_STAGE" = address ]; then
   printf "address-start\\n" >> "$FIXTURE_EVENTS"
+  printf "101\\n" > "$FIXTURE_CLOCK"
   exec sleep 5
 fi
 printf "unexpected-rpc\\n" >> "$FIXTURE_EVENTS"
@@ -171,13 +176,18 @@ for path in binary.iterdir():
     path.chmod(0o755)
 events = fixture / "events"
 events.write_text("")
+clock = fixture / "clock"
 script = r'''
 set -uo pipefail
 source "$1/charts/ton-k8s-operator/kubeton"
 export PATH="$2/bin:$PATH"
 read_tonnode_global_config() { printf '{"fixture":true}'; }
 read_tonnode_wallet_version_from_pod() { printf v1; }
-KUBETON_WALLET_QUERY_DEADLINE="$(($(date +%s) + 1))"
+# Keep the budget at one full second until the slow process starts. Real epoch
+# seconds can roll over during shell setup and expire before that process runs.
+# The fixture advances this clock; run_with_timeout still uses a real timeout.
+date() { [[ "$*" == +%s ]] || return 97; cat "$FIXTURE_CLOCK"; }
+KUBETON_WALLET_QUERY_DEADLINE=101
 result=0
 if [[ "$FIXTURE_SLOW_STAGE" == address ]]; then
   resolve_tonnode_wallet_row_from_pod unit-ns tonnode-0 validator_wallet_001 || result=$?
@@ -189,7 +199,9 @@ fi
 '''
 for stage in ("https", "address"):
     events.write_text("")
-    environment = dict(os.environ, FIXTURE_EVENTS=str(events), FIXTURE_SLOW_STAGE=stage)
+    clock.write_text("100\n")
+    environment = dict(os.environ, FIXTURE_EVENTS=str(events), FIXTURE_CLOCK=str(clock),
+                       FIXTURE_SLOW_STAGE=stage)
     started = time.monotonic()
     try:
         result = subprocess.run(["bash", "-c", script, "_", str(repository), str(fixture)],
