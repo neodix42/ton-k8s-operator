@@ -22402,7 +22402,16 @@ run_logs() {
 
 run_status() {
   require_bin kubectl
-  mapfile -t pod_rows < <(list_ton_pods)
+  local pod_listing=""
+  local -a pod_rows=()
+  # Process substitution hides kubectl's exit status. Query successfully before
+  # treating an empty response as an empty cluster or using any partial output.
+  if ! pod_listing="$(list_ton_pods)"; then
+    echo "Error: could not list TON pods for status." >&2
+    node_check_print_kubernetes_access_hint
+    return 1
+  fi
+  mapfile -t pod_rows <<<"$pod_listing"
   if [[ ${#pod_rows[@]} -eq 0 || -z "${pod_rows[0]}" ]]; then
     echo "No TON pods found."
     return

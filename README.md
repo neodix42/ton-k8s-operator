@@ -202,9 +202,10 @@ For private workers or a DMZ, also complete the
 ### Access to the production Kubernetes cluster
 
 Run `kubectl`, Helm and `kubeton` as the same user with the same `KUBECONFIG`.
-Both `./kubeton check` and `./kubeton bootstrap-baremetal` need working Kubernetes
-access before they can inspect StorageClasses or nodes. Installation/bootstrap
-also requires permission to manage cluster resources, including CRDs and RBAC.
+`./kubeton status`, `./kubeton check` and `./kubeton bootstrap-baremetal` need
+working Kubernetes access before they can inspect pods, StorageClasses or nodes.
+Installation/bootstrap also requires permission to manage cluster resources,
+including CRDs and RBAC.
 
 Use a readable kubeconfig supplied by the administrator of your production
 cluster. Select that file explicitly and verify the target cluster before
@@ -2121,8 +2122,34 @@ If you use `local-path` StorageClass:
 
 An error mentioning `/etc/rancher/k3s/k3s.yaml` comes from the selected
 `kubectl` client or its kubeconfig settings. The operator does not require k3s
-or select that path. Point `KUBECONFIG` at the intended production cluster's
-configuration as described in [Access to the production Kubernetes cluster](#access-to-the-production-kubernetes-cluster).
+or select that path, and the release installer does not install k3s. Updating
+the operator bundle does not replace the host's Kubernetes client or its
+configuration. If `kubectl get nodes` produces the same warning by itself,
+resolve that client/configuration issue before running kubeton.
+
+On Linux, inspect which client and configuration your shell selects:
+
+```bash
+type -a kubectl
+readlink -f "$(type -P kubectl)"
+printf 'KUBECONFIG=%s\n' "${KUBECONFIG:-<unset; client default>}"
+systemctl is-active k3s k3s-agent
+```
+
+If the executable resolves to `k3s`, it is the bundled k3s client, which uses
+the k3s kubeconfig by default. An explicitly set `KUBECONFIG` can also select
+that file. Inactive services do not rule out an installed client. These checks
+identify the selected software and configuration; determining who installed
+it requires the host's provisioning or administrator records.
+
+Select a readable kubeconfig for your intended production cluster as described
+in [Access to the production Kubernetes cluster](#access-to-the-production-kubernetes-cluster).
+Setting `KUBECONFIG` selects the cluster for both kubectl and Helm. When another
+client is needed, have the host administrator install the upstream `kubectl`
+and ensure its executable is selected through `PATH`.
+
+If listing pods fails, `kubeton status` returns an error. `No TON pods found.`
+is reserved for a successful query with no matching pods.
 
 If you intentionally use an existing k3s cluster, its administrator can provide
 appropriate access; see [k3s cluster access](https://docs.k3s.io/cluster-access).
