@@ -5,8 +5,8 @@
 Install **Helm 3** on the machine running these commands and complete the
 [prerequisites](#prerequisites) first. Verify Helm is available with `helm version`.
 
-Bootstrap a local installation bundle from a pinned release for your existing
-Kubernetes cluster:
+Download a pinned release bundle to your administration machine for your
+existing production Kubernetes cluster:
 
 ```bash
 wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.17/install.sh" | bash
@@ -186,7 +186,10 @@ Kubernetes `OOMKilled` events. Disable `debug.jemalloc.enabled` and apply
 
 ## Prerequisites
 
-For deployment to an existing Kubernetes cluster:
+Production installation uses your existing Kubernetes cluster. Provision and
+manage that cluster separately; the release installer downloads the operator
+bundle and does not install a Kubernetes distribution. Local development tools
+are optional and are covered under [Local Development and Testing](#local-development-and-testing-k3d).
 
 - `kubectl` configured to access the target cluster
 - Helm 3 installed locally (`helm version`); required by `install.sh` to download the chart
@@ -196,36 +199,29 @@ For deployment to an existing Kubernetes cluster:
 For private workers or a DMZ, also complete the
 [TON networking prerequisites](#bare-metal-dmz-and-vpn-networking) before starting TON.
 
-### Kubernetes access and k3s kubeconfig
+### Access to the production Kubernetes cluster
 
 Run `kubectl`, Helm and `kubeton` as the same user with the same `KUBECONFIG`.
 Both `./kubeton check` and `./kubeton bootstrap-baremetal` need working Kubernetes
 access before they can inspect StorageClasses or nodes. Installation/bootstrap
 also requires permission to manage cluster resources, including CRDs and RBAC.
 
-On a k3s server, the bundled `kubectl` defaults to
-`/etc/rancher/k3s/k3s.yaml`, which a regular user may not be allowed to read.
-With administrator authorization, create a private copy for the account running
-kubeton, then explicitly select it for both `kubectl` and Helm:
+Use a readable kubeconfig supplied by the administrator of your production
+cluster. Select that file explicitly and verify the target cluster before
+installing anything. Replace the example path with your actual kubeconfig:
 
 ```bash
-install -d -m 700 "$HOME/.kube"
-sudo install -m 600 -o "$(id -u)" -g "$(id -g)" \
-  /etc/rancher/k3s/k3s.yaml "$HOME/.kube/k3s-ton.yaml"
-export KUBECONFIG="$HOME/.kube/k3s-ton.yaml"
-
+export KUBECONFIG="/path/to/production-kubeconfig.yaml"
 kubectl config current-context
 kubectl get nodes -o wide
 kubectl get storageclass
 helm list --all-namespaces
 ```
 
-This file contains cluster administrator credentials; keep it private. Repeat
-the `export KUBECONFIG=...` in each new shell, or add it to your shell startup
-configuration. Refresh the copy when k3s renews its embedded certificates.
+Keep the kubeconfig private and repeat the `export KUBECONFIG=...` in each new
+shell, or add it to your shell startup configuration.
 For a client on a VPN workstation, use a VPN-reachable API server address with
 a matching TLS certificate; `127.0.0.1` refers to the client machine.
-See [k3s cluster access](https://docs.k3s.io/cluster-access).
 
 After these commands succeed, run `./kubeton check` and, if needed,
 `./kubeton bootstrap-baremetal` from the downloaded bundle directory.
@@ -233,11 +229,13 @@ An `error loading config file ... permission denied` means the StorageClass
 query could not run; it does not establish that `local-path` is missing.
 If access succeeds but the configured class is absent, provision that storage
 backend or select an existing class in `tonnode-values.yaml` before retrying.
+Select your production data StorageClass with
+`tonNode.storage.storageClassName`; `local-path` is the chart's default name.
 
 ## Production Deployment
 
 After installing the [prerequisites](#prerequisites), including **Helm 3**,
-bootstrap a local installation bundle from a pinned release:
+download a pinned release bundle to the administration machine:
 
 ```bash
 wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.17/install.sh" | bash
@@ -2073,11 +2071,12 @@ default-deny `NetworkPolicy` rules, allow the TON peer ingress/egress, DNS and
 required internal services such as Vault separately; the chart does not create
 a TON traffic policy. See [NetworkPolicy behavior](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
 Keep node-to-node CNI, API, kubelet and storage traffic working inside the DMZ.
-For k3s this includes TCP `6443` to servers, UDP `8472` between nodes with the
-default Flannel VXLAN backend, and TCP `10250` where kubelet metrics/API access
-is required; HA embedded etcd also needs TCP `2379`/`2380` between servers.
-Restrict these cluster ports to trusted networks; use the rules for your actual
-CNI and storage backend from the [k3s network requirements](https://docs.k3s.io/installation/requirements#networking).
+Use the ports configured for your existing cluster: commonly TCP `6443` for the
+API server, TCP `10250` for the kubelet API, and TCP `2379`/`2380` between etcd
+members where applicable. CNI overlay and storage ports depend on the installed
+backends. Restrict cluster ports to trusted networks and follow the
+[Kubernetes ports reference](https://kubernetes.io/docs/reference/networking/ports-and-protocols/)
+alongside your distribution, CNI and storage documentation.
 
 After deployment, inspect `./kubeton status` and `./kubeton exec-mtc status` for
 ongoing synchronization and fresh masterchain progress. Verify the actual
@@ -2112,6 +2111,23 @@ If you use `local-path` StorageClass:
 - If an explicit `kubeton uninstall` or `kubeton drop` can record a TON PVC's immutable PV/PVC identity but cannot prove its local-path owning node, it clears that *unmounted PVC object's* finalizers so the claim cannot block teardown. It does not guess at the host directory or force-delete the PV; the unresolved storage record remains in the ledger and the command exits non-zero for manual reconciliation. The provisioner may independently honor a `Delete` reclaim policy after the PVC is removed, but kubeton does not claim that unverified host data was purged. A PVC with no durable identity record, or one still referenced by any pod, is never force-deleted.
 - `LOCAL_PATH_PROVISIONER_ROOT` is only needed for the optional wildcard fallback. `KUBETON_LOCAL_PATH_PATTERN_CLEANUP=true` may remove old, untracked directories by PVC-name pattern and is appropriate only in an isolated kubeton-owned cluster. Unknown historical directories without a PVC/PV or cleanup ledger cannot be safely attributed by default.
 - set `KUBETON_LOCAL_PATH_CLEANUP=false` to opt out of host cleanup. Local-path PVs then remain as an unresolved ledger item (and uninstall exits non-zero) rather than silently deleting unverified host data; CSI PV retry records are still retained. The ledger is stored in `kube-system` by default, because it is an authorization boundary for privileged node cleanup. The invoking identity needs read/write/delete access to that ConfigMap. Use `KUBETON_LOCAL_PATH_CLEANUP_LEDGER_NAME` and `KUBETON_LOCAL_PATH_CLEANUP_LEDGER_NAMESPACE` only when you need fixed ConfigMap placement for auditing or RBAC; choose an existing admin-only namespace that `kubeton uninstall` does not remove.
+
+</details>
+
+## Optional client configuration troubleshooting
+
+<details>
+<summary>kubectl unexpectedly selects a k3s kubeconfig</summary>
+
+An error mentioning `/etc/rancher/k3s/k3s.yaml` comes from the selected
+`kubectl` client or its kubeconfig settings. The operator does not require k3s
+or select that path. Point `KUBECONFIG` at the intended production cluster's
+configuration as described in [Access to the production Kubernetes cluster](#access-to-the-production-kubernetes-cluster).
+
+If you intentionally use an existing k3s cluster, its administrator can provide
+appropriate access; see [k3s cluster access](https://docs.k3s.io/cluster-access).
+This is optional distribution-specific troubleshooting, not a production
+installation step.
 
 </details>
 
