@@ -2111,6 +2111,11 @@ list_storage_class_default_rows() {
   kubectl get storageclass -o go-template='{{range .items}}{{.metadata.name}}{{"|"}}{{.provisioner}}{{"|"}}{{with .metadata.annotations}}{{index . "storageclass.kubernetes.io/is-default-class"}}{{end}}{{"|"}}{{with .metadata.annotations}}{{index . "storageclass.beta.kubernetes.io/is-default-class"}}{{end}}{{"\n"}}{{end}}'
 }
 
+node_check_print_kubernetes_access_hint() {
+  echo "Verify Kubernetes access as the same user with 'kubectl get nodes' and 'kubectl get storageclass'." >&2
+  echo "Check KUBECONFIG, kubeconfig file permissions, API connectivity, and Kubernetes authorization before retrying." >&2
+}
+
 # Match the operator's selection order when the configured data StorageClass is
 # omitted: preferred local classes, Longhorn, sorted defaults, sorted fallback.
 node_check_autodetect_storage_class() {
@@ -2118,6 +2123,7 @@ node_check_autodetect_storage_class() {
   local -a names=() defaults=()
   if ! rows="$(list_storage_class_default_rows)"; then
     echo "Error: cannot list StorageClasses to resolve TON data storage for node preflight." >&2
+    node_check_print_kubernetes_access_hint
     return 1
   fi
   while IFS='|' read -r name provisioner stable_default legacy_default; do
@@ -2202,8 +2208,9 @@ node_check_set_storage_disk_requirements() {
       return 1
     fi
     KUBETON_NODE_CHECK_TON_DATA_BYTES=$((KUBETON_NODE_CHECK_TON_DATA_BYTES + bytes))
-    if ! provisioner="$(kubectl get storageclass "$storage_class" --ignore-not-found -o jsonpath='{.provisioner}' 2>/dev/null)"; then
-      echo "Error: TON data StorageClass '${storage_class}' is missing or its provisioner cannot be read; cannot determine node disk requirements." >&2
+    if ! provisioner="$(kubectl get storageclass "$storage_class" --ignore-not-found -o jsonpath='{.provisioner}')"; then
+      echo "Error: cannot query TON data StorageClass '${storage_class}'; cannot determine node disk requirements." >&2
+      node_check_print_kubernetes_access_hint
       return 1
     fi
     provisioner="$(trim_whitespace "$provisioner")"

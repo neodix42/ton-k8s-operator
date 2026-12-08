@@ -168,6 +168,20 @@ if [[ "${1:-}" == "get" && "${2:-}" == "storageclass" && "${3:-}" == "encrypted-
 fi
 
 if [[ "${1:-}" == get && "${2:-}" == storageclass ]]; then
+  case "$mode" in
+    kubeconfig-permission)
+      printf '%s\n' 'error: error loading config file "/etc/rancher/k3s/k3s.yaml": open /etc/rancher/k3s/k3s.yaml: permission denied' >&2
+      exit 1
+      ;;
+    api-connection-refused)
+      printf '%s\n' 'The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?' >&2
+      exit 1
+      ;;
+    storage-forbidden)
+      printf '%s\n' 'Error from server (Forbidden): storageclasses.storage.k8s.io "local-path" is forbidden: User "fixture-user" cannot get resource "storageclasses" at the cluster scope' >&2
+      exit 1
+      ;;
+  esac
   case "${3:-}" in
     local-path)
       [[ "$mode" == gke-values ]] || printf '%s' rancher.io/local-path
@@ -178,7 +192,8 @@ if [[ "${1:-}" == get && "${2:-}" == storageclass ]]; then
       [[ "$mode" == storage-planned-longhorn ]] || printf '%s' driver.longhorn.io
       ;;
     mystery) printf '%s' example.com/custom-storage ;;
-    missing|unreadable) exit 1 ;;
+    missing) exit 0 ;;
+    unreadable) exit 1 ;;
     empty-provisioner) exit 0 ;;
     -o)
       [[ "$mode" == storage-list-unreadable ]] && exit 1
@@ -347,6 +362,33 @@ if [[ -s "$test_dir/curl.log" ]]; then
   exit 1
 fi
 
+# Failed kubeconfig/API access does not prove that the configured class is
+# missing. Preserve kubectl's actual cause and stop without changing the cluster.
+for entrypoint in check bootstrap-baremetal; do
+  for access_failure in kubeconfig-permission api-connection-refused storage-forbidden; do
+    output="$test_dir/$entrypoint-$access_failure.out"
+    if PATH="$fake_bin:$PATH" KUBETON_TEST_MODE="$access_failure" FORCE_BAREMETAL_BOOTSTRAP=true \
+      KUBETON_SKIP_NODE_PREREQ_CHECK=false KUBETON_TEST_LABEL_LOG="$test_dir/access-labels.log" \
+      KUBETON_TEST_HELM_LOG="$test_dir/access-helm.log" "$kubeton" "$entrypoint" >"$output" 2>&1; then
+      echo "expected $access_failure to stop $entrypoint" >&2
+      exit 1
+    fi
+    case "$access_failure" in
+      kubeconfig-permission) assert_contains '/etc/rancher/k3s/k3s.yaml: permission denied' "$output" ;;
+      api-connection-refused) assert_contains 'connection to the server 127.0.0.1:6443 was refused' "$output" ;;
+      storage-forbidden) assert_contains 'User "fixture-user" cannot get resource "storageclasses"' "$output" ;;
+    esac
+    assert_contains "cannot query TON data StorageClass 'local-path'" "$output"
+    assert_contains 'KUBECONFIG' "$output"
+    assert_not_contains "StorageClass 'local-path' is missing" "$output"
+    assert_not_contains 'Compatible target nodes:' "$output"
+  done
+done
+if [[ -s "$test_dir/access-labels.log" || -s "$test_dir/access-helm.log" ]]; then
+  echo 'failed kubeconfig/API access caused cluster mutations' >&2
+  exit 1
+fi
+
 # Remote/cloud and distributed PVC capacity must not be charged against a small
 # worker boot filesystem. Node headroom and DiskPressure remain mandatory.
 for remote_class in premium-rwo longhorn; do
@@ -446,6 +488,8 @@ for invalid_class in missing unreadable empty-provisioner; do
   fi
   assert_contains 'cannot determine node disk requirements' "$test_dir/$invalid_class.out"
 done
+assert_contains "StorageClass 'missing' is missing" "$test_dir/missing.out"
+assert_not_contains 'KUBECONFIG' "$test_dir/missing.out"
 # Fresh bootstrap is the sole exception for an absent, known Longhorn class;
 # an API/authorization failure remains fatal even with bootstrap forced.
 PATH="$fake_bin:$PATH" TON_STORAGE_CLASS_NAME=longhorn FORCE_BAREMETAL_BOOTSTRAP=true KUBETON_TEST_MODE=storage-planned-longhorn \

@@ -193,6 +193,47 @@ For deployment to an existing Kubernetes cluster:
 - Bash, Python 3, OpenSSL and `tar`
 - `curl` or `wget` to download the installer
 
+For private workers or a DMZ, also complete the
+[TON networking prerequisites](#bare-metal-dmz-and-vpn-networking) before starting TON.
+
+### Kubernetes access and k3s kubeconfig
+
+Run `kubectl`, Helm and `kubeton` as the same user with the same `KUBECONFIG`.
+Both `./kubeton check` and `./kubeton bootstrap-baremetal` need working Kubernetes
+access before they can inspect StorageClasses or nodes. Installation/bootstrap
+also requires permission to manage cluster resources, including CRDs and RBAC.
+
+On a k3s server, the bundled `kubectl` defaults to
+`/etc/rancher/k3s/k3s.yaml`, which a regular user may not be allowed to read.
+With administrator authorization, create a private copy for the account running
+kubeton, then explicitly select it for both `kubectl` and Helm:
+
+```bash
+install -d -m 700 "$HOME/.kube"
+sudo install -m 600 -o "$(id -u)" -g "$(id -g)" \
+  /etc/rancher/k3s/k3s.yaml "$HOME/.kube/k3s-ton.yaml"
+export KUBECONFIG="$HOME/.kube/k3s-ton.yaml"
+
+kubectl config current-context
+kubectl get nodes -o wide
+kubectl get storageclass
+helm list --all-namespaces
+```
+
+This file contains cluster administrator credentials; keep it private. Repeat
+the `export KUBECONFIG=...` in each new shell, or add it to your shell startup
+configuration. Refresh the copy when k3s renews its embedded certificates.
+For a client on a VPN workstation, use a VPN-reachable API server address with
+a matching TLS certificate; `127.0.0.1` refers to the client machine.
+See [k3s cluster access](https://docs.k3s.io/cluster-access).
+
+After these commands succeed, run `./kubeton check` and, if needed,
+`./kubeton bootstrap-baremetal` from the downloaded bundle directory.
+An `error loading config file ... permission denied` means the StorageClass
+query could not run; it does not establish that `local-path` is missing.
+If access succeeds but the configured class is absent, provision that storage
+backend or select an existing class in `tonnode-values.yaml` before retrying.
+
 ## Production Deployment
 
 After installing the [prerequisites](#prerequisites), including **Helm 3**,
@@ -1955,7 +1996,7 @@ Run them from repo root:
 
 ## Production TON Notes
 
-- `PUBLIC_IP`: by default, for `replicas=1`, operator tries node `ExternalIP`, then falls back to node host IP. For multi-replica or private/NAT workers, set `spec.network.publicIP`.
+- `PUBLIC_IP`: by default, for `replicas=1`, operator tries node `ExternalIP`, then falls back to node host IP. Multi-replica or private/NAT workers need a reachable advertised endpoint for every replica; the shared `spec.network.publicIP` applies to the entire TonNode (see the DMZ guidance below).
 - `hostPortsEnabled`: default is `true`. This is required for direct TON reachability on bare-metal/public-node setups (`validatorPort`, `quicPort`, `liteServerPort`).
 - When `spec.network.publicIP` is empty, operator pins replicas to a preselected worker hostname set before first launch to avoid advertised-IP drift after pod restarts.
 - New TON StatefulSets use Kubernetes `Parallel` pod management so all replicas can start at once. If `kubeton start` finds an older stopped StatefulSet using immutable `OrderedReady` policy, it recreates that StatefulSet while replicas are `0`; PVCs are retained and reused.
@@ -1966,6 +2007,83 @@ Run them from repo root:
 - If no StorageClass exists in the cluster, `TonNode` will stay `Ready=False` with reason `StorageClassMissing`.
 - `tonnode-values.yaml` keeps the upstream CPU/RAM requirement check enabled. The chart's base `values.yaml` includes `-i` for lab startup; remove that flag to enable the upstream check there too. `kubeton check` independently verifies Kubernetes capacity.
 - Right-size resources in `spec.resources` for TON fullnode/validator workloads.
+
+### Bare-metal DMZ and VPN networking
+
+A bare-metal cluster in a DMZ can run TON when its workers have the required
+Internet connectivity. VPN access to the Kubernetes API provides administration
+access; it does not by itself connect TON to public peers. A DMZ restricted to
+VPN traffic or an HTTP proxy does not satisfy TON's public peer requirements.
+See [TON network requirements](https://docs.ton.org/nodes/cpp/setup-mytonctrl#network-and-ports).
+
+The shipped `tonnode-values.yaml` has **three replicas**, `hostPortsEnabled: true`
+and an empty `publicIP`. The operator exposes worker host ports and creates a
+headless Service. It does not configure the DMZ firewall, public NAT mappings,
+or an Internet-facing load balancer. With multiple replicas, automatic
+`PUBLIC_IP` uses `status.hostIP`, which is commonly private in a DMZ. These
+defaults therefore need explicit networking configuration behind NAT.
+
+The following rules use the shipped ports; adjust them if you change the values:
+
+| Traffic | Required access |
+| --- | --- |
+| Public TON peers → each TON endpoint | UDP `30001` (ADNL) and UDP `31001` (QUIC), forwarded to the corresponding worker host ports |
+| TON pods/workers → public TON peers | Outbound UDP to changing peer IPs and destination ports, with return traffic; allowing only destination ports `30001`/`31001` is insufficient |
+| Nodes, pods and installation client → downloads | DNS (UDP/TCP `53`) via the configured resolvers and HTTPS (TCP `443`) to the selected image/chart registries, global configuration and dump endpoints, or accessible mirrors |
+| Lite-server clients → TON | TCP `30003`, restricted to the clients or VPN networks that need it |
+| Administration and monitoring | Keep Kubernetes API, SSH, validator console `30002`, exporter `9777`, Vault and dashboards on trusted cluster/VPN networks |
+
+ADNL and QUIC use UDP, which a standard HTTP/HTTPS Kubernetes `Ingress` does
+not carry. Use the existing host ports with perimeter
+firewall/DNAT rules, or explicitly provision a UDP-capable layer-4 endpoint.
+See the [TON container ports](https://github.com/ton-blockchain/ton/blob/master/docker/README.md#configuration)
+and [Kubernetes Ingress scope](https://kubernetes.io/docs/concepts/services-networking/ingress/).
+
+For NAT workers, the advertised `tonNode.network.publicIP` and configured
+validator/QUIC ports must match the public forwarding. Keep worker placement,
+outbound SNAT and return routing consistent with that public endpoint; a VPN
+default route must not divert TON traffic through a different public endpoint.
+One UDP endpoint must route to one
+TON identity, rather than round-robin across several validators. Because a
+TonNode has one shared public IP/port configuration, separate single-replica
+TonNodes with explicit worker selectors and distinct public endpoints are the
+simplest configuration when workers have different NAT mappings. Changing only
+`publicIP` does not create forwarding rules. Use distinct `tonNode.name` values
+for separate fleets and avoid conflicting host ports on the same worker.
+
+For example, merge the following into the existing `tonNode` values for **one**
+NAT-mapped worker, replacing both placeholders. Forward that public IP's UDP
+`30001` and `31001` to the selected worker's same ports before starting:
+
+```yaml
+tonNode:
+  replicas: 1
+  nodeSelector:
+    kubernetes.io/hostname: YOUR_WORKER_HOSTNAME
+  network:
+    hostPortsEnabled: true
+    publicIP: "YOUR_STATIC_PUBLIC_IPV4"
+    validatorPort: 30001
+    quicPort: 31001
+    liteServerPort: 30003
+```
+
+Kubernetes pod networking must also permit these paths. If your CNI enforces
+default-deny `NetworkPolicy` rules, allow the TON peer ingress/egress, DNS and
+required internal services such as Vault separately; the chart does not create
+a TON traffic policy. See [NetworkPolicy behavior](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
+Keep node-to-node CNI, API, kubelet and storage traffic working inside the DMZ.
+For k3s this includes TCP `6443` to servers, UDP `8472` between nodes with the
+default Flannel VXLAN backend, and TCP `10250` where kubelet metrics/API access
+is required; HA embedded etcd also needs TCP `2379`/`2380` between servers.
+Restrict these cluster ports to trusted networks; use the rules for your actual
+CNI and storage backend from the [k3s network requirements](https://docs.k3s.io/installation/requirements#networking).
+
+After deployment, inspect `./kubeton status` and `./kubeton exec-mtc status` for
+ongoing synchronization and fresh masterchain progress. Verify the actual
+advertised addresses and UDP forwarding from outside the DMZ. A Ready pod,
+downloaded dump, passing `kubeton check`, or successful UDP `nc` invocation
+alone does not prove peer connectivity or sustained synchronization.
 
 ### How TON Storage Is Placed
 
