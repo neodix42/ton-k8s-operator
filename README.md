@@ -1681,6 +1681,13 @@ refreshes TonNode scrape resources (`Service` + `VMServiceScrape`) from
 `CUSTOM_PARAMETERS --exporter-address` after applying the fleet, including the
 first start when no TonNode existed during metrics setup.
 
+VMAgent and VMAuth check their generated config files every 10 seconds. Their
+sidecars still update those files and send a local health request in place of
+the `/-/reload` request that can crash the applications when the host denies
+self-signaling. The fix requires no changes to DMZ network or pod security
+policies. [VMAgent config updates](https://docs.victoriametrics.com/victoriametrics/vmagent/#configuration-update)
+and [VMAuth config updates](https://docs.victoriametrics.com/victoriametrics/vmauth/).
+
 Use `kubeton logs` for access instructions. `kubeton uninstall` and
 `kubeton purge` remove the managed logging/metrics resources and local
 port-forwards.

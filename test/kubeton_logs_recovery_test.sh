@@ -133,6 +133,12 @@ test_recovery() (
         record route-patched
         touch "$work/route"
         ;;
+      patch/vmauth)
+        [[ "$name" == "$fixture_stack" && "$4" == --type=merge && "$5" == -p ]] || unexpected "$*"
+        [[ "$fixture_mode" != existing-auth-patch-failure ]] || return 1
+        printf '%s\n' "$6" >>"$work/auth-patch.jsonl"
+        record auth-reload-patched
+        ;;
       wait/*)
         record wait
         [[ "$fixture_mode" != wait-failure && "$fixture_mode" != existing-retry ]] || return 1
@@ -164,9 +170,13 @@ test_recovery() (
       grep -q '^forward$' "$work/events" || fail 'gateway was not forwarded'
       if [[ "$fixture_mode" == existing-* ]]; then
         [[ ! -e "$work/auth.yaml" && ! -e "$work/user.yaml" ]] || fail 'existing auth was overwritten'
+        grep -q '^auth-reload-patched$' "$work/events" || fail 'existing gateway still uses signal-based reloads'
       else
         grep -Fq 'userSelector:' "$work/auth.yaml" || fail 'new gateway must select managed users in its namespace'
         ! grep -Fq 'selectAllByDefault: true' "$work/auth.yaml" || fail 'new gateway selected unrelated cluster users'
+        grep -Fq '    configCheckInterval: "10s"' "$work/auth.yaml" || fail 'new gateway does not poll config'
+        grep -Fq '    reload-url: "http://127.0.0.1:8435/health"' "$work/auth.yaml" \
+          || fail 'new gateway still uses signal-based reloads'
         grep -Fq 'generatePassword: true' "$work/user.yaml" || fail 'new user needs automatic credentials'
         grep -Fq 'http://running-backend.custom-logs.svc:19428' "$work/user.yaml" || fail 'actual backend URL lost'
       fi
@@ -202,11 +212,22 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     assert route == {"static": {"url": "http://running-backend.custom-logs.svc:19428"}, "paths": ["/select/.*"]}
 PY
   fi
+  if [[ -e "$work/auth-patch.jsonl" ]]; then
+    python3 - "$work/auth-patch.jsonl" <<'PY'
+import json, pathlib, sys
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    patch = json.loads(line)
+    assert patch == {"spec": {
+        "extraArgs": {"configCheckInterval": "10s"},
+        "configReloaderExtraArgs": {"reload-url": "http://127.0.0.1:8435/health"},
+    }}
+PY
+  fi
 )
 
 for fixture_mode in backend-only missing-operator unprotected existing-ready existing-empty existing-retry \
   discovery-failure missing-backend missing-operator-failure crd-denied owner-denied foreign-owner apply-failure \
-  existing-patch-failure policy-denied wait-failure rollout-failure credentials-failure; do
+  existing-patch-failure existing-auth-patch-failure policy-denied wait-failure rollout-failure credentials-failure; do
   test_recovery "$fixture_mode"
 done
 echo 'kubeton logs existing-cluster recovery checks: PASS'

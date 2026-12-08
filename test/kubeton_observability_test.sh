@@ -112,12 +112,53 @@ test_metrics_reuses_ready_logs() (
   fi
 )
 
+test_metrics_uses_signal_free_config_reload() (
+  source "$kubeton"
+  local manifest="$test_dir/metrics-stack.yaml" waits="$test_dir/metrics-stack.waits"
+  kubectl() {
+    [[ "$*" == '-n vm apply -f -' ]] || fail "unexpected kubectl call: $*"
+    cat >"$manifest"
+  }
+  wait_victoria_metrics_cr_operational() { printf '%s\n' "$*" >>"$waits"; }
+
+  ensure_victoria_metrics_stack vm kubeton kubeton '' 10 'http://logs.vm.svc:9428'
+  local component flag document
+  for component in VMAgent VMAuth; do
+    document="$test_dir/$component.yaml"
+    awk -v "kind=$component" '$0 == "---" { active=0 } $0 == "kind: " kind { active=1 } active' \
+      "$manifest" >"$document"
+    flag=configCheckInterval
+    [[ "$component" != VMAgent ]] || flag=promscrape.configCheckInterval
+    grep -Fq '  extraArgs:' "$document" || fail "$component has no application arguments"
+    grep -Fq "    $flag: \"10s\"" "$document" || fail "$component does not poll its generated config"
+    grep -Fq '  configReloaderExtraArgs:' "$document" || fail "$component has no reloader override"
+    grep -Fq '    reload-url: "http://127.0.0.1:8435/health"' "$document" \
+      || fail "$component reloader still calls the signal-triggering endpoint"
+    ! grep -Eq 'Unconfined|privileged: true|SYS_ADMIN|SYS_PTRACE' "$document" \
+      || fail "$component weakens pod security for reloads"
+  done
+  grep -Fq 'url: "http://vmsingle-kubeton.vm.svc:8428/api/v1/write"' "$manifest" || fail 'metrics storage route lost'
+  grep -Fq 'url: "http://logs.vm.svc:9428"' "$manifest" || fail 'authenticated logs route lost'
+  [[ "$(cat "$waits")" == $'vm vmsingle kubeton 10\nvm vmagent kubeton 10\nvm vmauth kubeton 10\nvm vmuser kubeton 10' ]] \
+    || fail 'metrics stack readiness checks changed'
+
+  # The start wrapper checks this status conditionally, so fail explicitly on
+  # an apply error rather than relying on Bash errexit to stop the function.
+  rm "$waits"
+  kubectl() { cat >/dev/null; return 1; }
+  if ensure_victoria_metrics_stack vm kubeton kubeton '' 10; then
+    fail 'metrics setup hid a manifest apply failure'
+  fi
+  [[ ! -e "$waits" ]] || fail 'metrics setup checked readiness after a failed apply'
+)
+
 test_start_lifecycle ready
 test_start_lifecycle logs-fail
 test_start_lifecycle metrics-fail
 test_metrics_reuses_ready_logs ready
 test_metrics_reuses_ready_logs stale
 test_metrics_reuses_ready_logs stack-fail
+test_metrics_uses_signal_free_config_reload
 
 source "$kubeton"
 usage >"$test_dir/help"

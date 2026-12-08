@@ -6047,7 +6047,10 @@ EOB
 )"
   fi
 
-  cat <<EOF | kubectl -n "$ns" apply -f - >/dev/null
+  # Keep the sidecar copying generated config, but use file polling for
+  # reloads: the applications' /-/reload handlers self-signal and can panic
+  # when the host security policy denies SIGHUP.
+  cat <<EOF | kubectl -n "$ns" apply -f - >/dev/null || return 1
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMSingle
 metadata:
@@ -6069,6 +6072,10 @@ metadata:
     app.kubernetes.io/part-of: kubeton-victoria-metrics
 spec:
   selectAllByDefault: true
+  extraArgs:
+    promscrape.configCheckInterval: "10s"
+  configReloaderExtraArgs:
+    reload-url: "http://127.0.0.1:8435/health"
   remoteWrite:
     - url: $(yaml_quote "$remote_write_url")
 ---
@@ -6083,6 +6090,10 @@ metadata:
     app.kubernetes.io/part-of: kubeton-victoria-metrics
 spec:
   selectAllByDefault: true
+  extraArgs:
+    configCheckInterval: "10s"
+  configReloaderExtraArgs:
+    reload-url: "http://127.0.0.1:8435/health"
 ---
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMUser
@@ -22560,10 +22571,18 @@ metadata:
     app.kubernetes.io/managed-by: kubeton
     app.kubernetes.io/part-of: kubeton-victoria-metrics
 spec:
+  extraArgs:
+    configCheckInterval: "10s"
+  configReloaderExtraArgs:
+    reload-url: "http://127.0.0.1:8435/health"
   userSelector:
     matchLabels:
       app.kubernetes.io/managed-by: kubeton
 EOF
+  else
+    kubectl -n "$ns" patch vmauth "$stack_name" --type=merge \
+      -p '{"spec":{"extraArgs":{"configCheckInterval":"10s"},"configReloaderExtraArgs":{"reload-url":"http://127.0.0.1:8435/health"}}}' \
+      >/dev/null || return 1
   fi
   route="{\"static\":{\"url\":$(json_quote "http://${logs_service}.${logs_ns}.svc:${logs_port}")},\"paths\":[\"/select/.*\"]}"
   if [[ -z "$user_owner" ]]; then
