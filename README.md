@@ -386,6 +386,32 @@ storage class and may also use Longhorn. On GKE, the managed bootstrap prepares
 iSCSI and encryption tools on selected workers. Other environments require
 administrator-managed host packages, mount propagation and disk preparation.
 
+#### Longhorn reports `MultipathdIsRunning`
+
+On systemd workers that do not use multipath storage, opt into the automatic
+workaround from the machine where you run kubeton.
+
+```bash
+KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true ./kubeton start
+```
+
+During Longhorn bootstrap, kubeton reports the affected nodes and runs a
+temporary privileged helper on each flagged, selected storage worker. The
+helper checks for device-mapper multipath maps before stopping and masking
+`multipathd` and its activation socket. Kubeton verifies the fix directly on
+every repaired worker before continuing with Vault and TON. Longhorn 1.10 can
+take up to 30 minutes to refresh its cached node condition.
+
+If the cluster blocks the helper, kubeton prints a command to run on each
+affected worker. After applying it, wait for the Longhorn condition to refresh
+and rerun `./kubeton start` from the bundle directory. If the helper can run,
+the automatic command above can recheck the workers immediately. Bootstrap
+reuses the existing healthy Longhorn release.
+For SAN or other workers that require multipath, have the storage administrator
+configure and verify an exclusion for the Longhorn devices. Only after verifying
+that exclusion, use `KUBETON_FAIL_ON_LONGHORN_MULTIPATHD=false ./kubeton start`
+if Longhorn still reports the running daemon. [Longhorn troubleshooting guide](https://longhorn.io/kb/troubleshooting-volume-with-multipath/).
+
 After a successful `./kubeton start`, **you must run `./kubeton backup-keys`**
 as part of this production deployment workflow. It refreshes each node's
 in-cluster encrypted bundle and exports a current recovery copy to the machine
@@ -1328,6 +1354,7 @@ KUBETON_VOLUME_STAGE_TIMEOUT_SECONDS
 KUBETON_LONGHORN_READY_TIMEOUT_SECONDS
 KUBETON_VAULT_MOUNT_RECOVERY_ATTEMPTS
 KUBETON_FAIL_ON_LONGHORN_MULTIPATHD
+KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD
 KUBETON_LAUNCH_LOGS_ENABLED
 KUBETON_LAUNCH_LOG_ROOT
 KUBETON_LAUNCH_SNAPSHOT_INTERVAL_SECONDS

@@ -76,6 +76,7 @@ KUBETON_LONGHORN_READY_TIMEOUT_SECONDS="${KUBETON_LONGHORN_READY_TIMEOUT_SECONDS
 KUBETON_SKIP_LONGHORN_HELM_UPGRADE_WHEN_READY="${KUBETON_SKIP_LONGHORN_HELM_UPGRADE_WHEN_READY:-true}"
 KUBETON_VAULT_MOUNT_RECOVERY_ATTEMPTS="${KUBETON_VAULT_MOUNT_RECOVERY_ATTEMPTS:-2}"
 KUBETON_FAIL_ON_LONGHORN_MULTIPATHD="${KUBETON_FAIL_ON_LONGHORN_MULTIPATHD:-true}"
+KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD="${KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD:-false}"
 KUBETON_LAUNCH_LOGS_ENABLED="${KUBETON_LAUNCH_LOGS_ENABLED:-true}"
 KUBETON_LAUNCH_LOG_ROOT="${KUBETON_LAUNCH_LOG_ROOT:-${PWD}/kubeton-launch-logs}"
 KUBETON_LAUNCH_SNAPSHOT_INTERVAL_SECONDS="${KUBETON_LAUNCH_SNAPSHOT_INTERVAL_SECONDS:-15}"
@@ -9387,31 +9388,179 @@ ensure_longhorn_daemonsets_constrained() {
   return 1
 }
 
+list_longhorn_multipathd_conditions() {
+  kubectl -n "$LONGHORN_NAMESPACE" get nodes.longhorn.io --request-timeout=10s \
+    -o go-template='{{range .items}}{{ $node := .metadata.name }}{{range .status.conditions}}{{if eq .type "Multipathd"}}{{$node}}{{"\x1f"}}{{.status}}{{"\x1f"}}{{.reason}}{{"\x1f"}}{{.message}}{{"\n"}}{{end}}{{end}}{{end}}'
+}
+
+# Longhorn 1.10 can cache its environment check for 30 minutes. Keep direct
+# verification scoped to this invocation and to the exact nodes we repaired.
+declare -A KUBETON_LONGHORN_MULTIPATHD_VERIFIED=()
+
+print_longhorn_multipathd_recovery() {
+  echo "On each affected worker where multipath is unused, run this host command:" >&2
+  {
+    printf "sudo /bin/sh <<'KUBETON_MULTIPATHD_FIX'\n"
+    build_longhorn_multipathd_host_script
+    printf '\nKUBETON_MULTIPATHD_FIX\n'
+  } >&2
+  echo "If a worker needs multipath, have its storage administrator configure the Longhorn device exclusion:" >&2
+  echo "  https://longhorn.io/kb/troubleshooting-volume-with-multipath/" >&2
+  echo "After the host fix, rerun ./kubeton start once the Longhorn node condition refreshes (up to 30 minutes on Longhorn 1.10)." >&2
+  echo "If the helper is available, rerun with KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true to verify the fix without waiting for that refresh." >&2
+}
+
+build_longhorn_multipathd_host_script() {
+  cat <<'SCRIPT'
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+fail() { printf '[longhorn multipath] Error: %s\n' "$*" >&2; exit 1; }
+
+check_multipath_maps() {
+  [ -d /sys/block ] && [ -r /sys/block ] && [ -x /sys/block ] \
+    || fail 'Cannot inspect host block devices.'
+  have_dm=false
+  for device in /sys/block/dm-*; do
+    [ -e "$device" ] || [ -L "$device" ] || continue
+    have_dm=true
+    uuid=$(cat "$device/dm/uuid") || fail "Cannot read the device-mapper UUID for ${device##*/}."
+    case "$uuid" in
+      mpath-*|part*-mpath-*) fail "Active multipath map detected on ${device##*/}. Ask your storage administrator to configure multipath for Longhorn." ;;
+    esac
+  done
+  if [ "$have_dm" = true ]; then
+    command -v dmsetup >/dev/null || fail 'dmsetup is required to inspect host device-mapper tables.'
+    tables=$(dmsetup table --target multipath) || fail 'Cannot inspect host device-mapper tables.'
+    [ -z "$tables" ] || fail 'Active multipath tables detected. Ask your storage administrator to configure multipath for Longhorn.'
+  fi
+}
+
+command -v systemctl >/dev/null || fail 'This worker does not provide systemctl.'
+command -v pgrep >/dev/null || fail 'pgrep is required to check the host multipath daemon.'
+check_multipath_maps
+
+# Resolve both units before changing either. Some distributions lack the socket.
+units=''
+for unit in multipathd.socket multipathd.service; do
+  load=$(systemctl show --property=LoadState --value "$unit") \
+    || [ "$load" = not-found ] || fail "Cannot inspect $unit with systemd."
+  case "$load" in
+    loaded|masked) units="$units $unit" ;;
+    not-found) ;;
+    *) fail "Cannot safely handle $unit in load state '$load'." ;;
+  esac
+done
+
+for unit in $units; do
+  check_multipath_maps
+  printf '[longhorn multipath] Stopping and masking %s ...\n' "$unit"
+  systemctl mask --now "$unit" || fail "Could not stop and mask $unit."
+  active=$(systemctl show --property=ActiveState --value "$unit") || fail "Cannot verify $unit activity."
+  enabled=$(systemctl show --property=UnitFileState --value "$unit") || fail "Cannot verify the mask for $unit."
+  [ "$active" = inactive ] && [ "$enabled" = masked ] || fail "$unit is not inactive and persistently masked."
+done
+
+if pgrep -x multipathd >/dev/null; then
+  fail 'A multipathd process remains active on the host.'
+else
+  [ "$?" -eq 1 ] || fail 'Could not check host multipathd processes.'
+fi
+check_multipath_maps
+printf '%s\n' '[longhorn multipath] Verified that multipathd is inactive.'
+SCRIPT
+}
+
+repair_longhorn_multipathd_on_node() (
+  local node="$1" pod script deadline phase
+  if [[ ! "$node" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+    echo "Error: invalid Longhorn worker name for multipath remediation: $node" >&2
+    return 1
+  fi
+  script="$(build_longhorn_multipathd_host_script)" || return 1
+  pod="kubeton-multipath-${BASHPID}-${RANDOM}-${RANDOM}"
+  trap 'kubectl --request-timeout=10s -n "$LONGHORN_NAMESPACE" delete pod "$pod" --ignore-not-found --wait=false >/dev/null || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  echo "[longhorn multipath] Applying the host fix on ${node} ..."
+  if ! kubectl --request-timeout=10s -n "$LONGHORN_NAMESPACE" create -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  labels:
+    app.kubernetes.io/name: kubeton-longhorn-multipath
+    app.kubernetes.io/managed-by: kubeton
+spec:
+  automountServiceAccountToken: false
+  hostPID: true
+  restartPolicy: Never
+  activeDeadlineSeconds: 120
+  nodeName: $(yaml_quote "$node")
+  containers:
+    - name: repair
+      image: $(yaml_quote "$KUBETON_GKE_LONGHORN_PREREQ_IMAGE")
+      imagePullPolicy: IfNotPresent
+      command: ["nsenter", "--target", "1", "--mount", "--net", "--root", "--wd", "--", "/bin/sh", "-ec"]
+      args:
+        - |
+$(printf '%s\n' "$script" | sed 's/^/          /')
+      securityContext:
+        privileged: true
+        runAsUser: 0
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+EOF
+  then
+    echo "Error: could not create the multipathd repair helper on ${node}." >&2
+    return 1
+  fi
+
+  deadline=$((SECONDS + 135))
+  while (( SECONDS < deadline )); do
+    phase="$(kubectl --request-timeout=5s -n "$LONGHORN_NAMESPACE" get pod "$pod" -o jsonpath='{.status.phase}')" || return 1
+    case "$phase" in
+      Succeeded)
+        kubectl --request-timeout=10s -n "$LONGHORN_NAMESPACE" logs "$pod" || true
+        echo "[longhorn multipath] Host fix verified on ${node}."
+        return 0
+        ;;
+      Failed)
+        kubectl --request-timeout=10s -n "$LONGHORN_NAMESPACE" logs "$pod" >&2 || true
+        echo "Error: multipathd repair did not complete on ${node}." >&2
+        return 1
+        ;;
+    esac
+    sleep 2
+  done
+  kubectl --request-timeout=10s -n "$LONGHORN_NAMESPACE" logs "$pod" >&2 || true
+  echo "Error: timed out waiting for multipathd repair on ${node}." >&2
+  return 1
+)
+
 verify_longhorn_multipathd_safe() {
   if ! is_true "$KUBETON_FAIL_ON_LONGHORN_MULTIPATHD"; then
     return 0
   fi
-  if ! kubectl get namespace "$LONGHORN_NAMESPACE" >/dev/null 2>&1; then
-    return 0
-  fi
-  if ! kubectl -n "$LONGHORN_NAMESPACE" get nodes.longhorn.io >/dev/null 2>&1; then
-    return 0
-  fi
-
-  local selector=""
+  local selector="" selected_rows rows
   local selected_count=0
   local node status reason message row
   local -A selected_nodes=()
-  local -a bad_nodes=()
+  local -a bad_nodes=() repair_nodes=()
 
   if [[ -n "${LONGHORN_NODE_SELECTOR:-}" ]]; then
     selector="$(longhorn_selector_to_kubectl_selector "$LONGHORN_NODE_SELECTOR")" || return 1
+    selected_rows="$(list_schedulable_nodes_by_selector "$selector")" || return 1
     while IFS= read -r node; do
       node="$(trim_whitespace "$node")"
       [[ -z "$node" ]] && continue
       selected_nodes["$node"]=1
       ((selected_count+=1))
-    done < <(list_schedulable_nodes_by_selector "$selector" || true)
+    done <<<"$selected_rows"
     if (( selected_count == 0 )); then
       echo "Error: LONGHORN_NODE_SELECTOR='${LONGHORN_NODE_SELECTOR}' matched no schedulable Kubernetes nodes." >&2
       echo "Cordoned nodes are ignored for Vault/TON mount preflight because workloads cannot schedule there." >&2
@@ -9419,7 +9568,11 @@ verify_longhorn_multipathd_safe() {
     fi
   fi
 
-  while IFS=$'\t' read -r node status reason message; do
+  if ! rows="$(list_longhorn_multipathd_conditions)"; then
+    echo "Error: could not read Longhorn multipathd conditions." >&2
+    return 1
+  fi
+  while IFS=$'\x1f' read -r node status reason message; do
     node="$(trim_whitespace "$node")"
     status="$(trim_whitespace "$status")"
     reason="$(trim_whitespace "$reason")"
@@ -9428,28 +9581,51 @@ verify_longhorn_multipathd_safe() {
     if (( selected_count > 0 )) && [[ -z "${selected_nodes[$node]:-}" ]]; then
       continue
     fi
+    if [[ "$reason" == MultipathdIsRunning && -n "${KUBETON_LONGHORN_MULTIPATHD_VERIFIED[$node]:-}" ]]; then
+      continue
+    fi
     if [[ "$status" == "False" || "$reason" == "MultipathdIsRunning" ]]; then
       row="$node"
       [[ -n "$reason" ]] && row+=" (${reason})"
       [[ -n "$message" ]] && row+=": ${message}"
       bad_nodes+=("$row")
+      if [[ "$reason" == MultipathdIsRunning ]]; then repair_nodes+=("$node"); fi
     fi
-  done < <(
-    kubectl -n "$LONGHORN_NAMESPACE" get nodes.longhorn.io \
-      -o go-template='{{range .items}}{{ $node := .metadata.name }}{{range .status.conditions}}{{if eq .type "Multipathd"}}{{$node}}{{"\t"}}{{.status}}{{"\t"}}{{.reason}}{{"\t"}}{{.message}}{{"\n"}}{{end}}{{end}}{{end}}' 2>/dev/null || true
-  )
+  done <<<"$rows"
 
   if [[ ${#bad_nodes[@]} -eq 0 ]]; then
     return 0
   fi
 
-  echo "Error: Longhorn reports multipathd running on selected storage node(s)." >&2
+  echo "[baremetal] Longhorn reports a multipathd problem on these storage nodes:" >&2
   printf '  - %s\n' "${bad_nodes[@]}" >&2
   echo "Longhorn volumes can be claimed by multipathd and fail first mount with:" >&2
   echo "  /dev/longhorn/pvc-* is apparently in use by the system; will not make a filesystem here" >&2
-  echo "Fix the host OS before running kubeton start: disable multipathd if unused, or blacklist Longhorn devices in /etc/multipath.conf." >&2
-  echo "Temporary bypass: KUBETON_FAIL_ON_LONGHORN_MULTIPATHD=false, but Vault/TON mounts may fail." >&2
-  return 1
+  if (( ${#bad_nodes[@]} != ${#repair_nodes[@]} )); then
+    echo "Error: a Longhorn multipathd condition has a different cause. Check the reported reason before changing worker services." >&2
+    return 1
+  fi
+  if ! is_true "$KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD"; then
+    echo "If none of these workers needs multipath, enable the automatic workaround with:" >&2
+    echo "  KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true ./kubeton start" >&2
+    print_longhorn_multipathd_recovery
+    return 1
+  fi
+  if (( selected_count == 0 )); then
+    echo "Error: automatic repair requires an explicit selector for the Longhorn storage nodes." >&2
+    print_longhorn_multipathd_recovery
+    return 1
+  fi
+  for node in "${repair_nodes[@]}"; do
+    echo "[baremetal] Applying the multipathd workaround on ${node} ..."
+    if ! repair_longhorn_multipathd_on_node "$node"; then
+      echo "Error: multipathd repair failed on ${node}." >&2
+      print_longhorn_multipathd_recovery
+      return 1
+    fi
+    KUBETON_LONGHORN_MULTIPATHD_VERIFIED["$node"]=1
+  done
+  echo "[baremetal] The affected workers passed the live multipathd check; continuing bootstrap."
 }
 
 repair_stale_longhorn_release() {

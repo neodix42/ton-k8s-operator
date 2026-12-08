@@ -159,6 +159,199 @@ for failed_check in wait multipath; do
   )
 done
 
+# Exercise the multipath gate on the bootstrap path. The Longhorn controller can
+# keep reporting its previous observation after the host confirms remediation.
+for multipath_case in default-off healthy repaired repair-failed unknown-reason scope-missing query-failed; do
+  (
+    source "$kubeton"
+    require_bin() { :; }
+    LONGHORN_NODE_SELECTOR="storage=ton"
+    KUBETON_FAIL_ON_LONGHORN_MULTIPATHD=true
+    KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true
+    if [[ "$multipath_case" == default-off ]]; then
+      KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=false
+    fi
+    if [[ "$multipath_case" == scope-missing ]]; then
+      LONGHORN_NODE_SELECTOR=''
+    fi
+    events="$test_dir/multipath-${multipath_case}.events"
+    output="$test_dir/multipath-${multipath_case}.out"
+    : >"$events"
+    kubectl() { fail "unexpected kubectl command: $*"; }
+    list_schedulable_nodes_by_selector() {
+      [[ "$*" == 'storage=ton' ]] || fail "wrong storage selector: $*"
+      printf 'worker-a\nworker-b\n'
+    }
+    report_multipath() { printf '%s\037%s\037%s\037%s\n' "$1" "$2" "$3" "$4"; }
+    list_longhorn_multipathd_conditions() {
+      printf 'check\n' >>"$events"
+      if [[ "$multipath_case" == query-failed ]]; then
+        return 1
+      fi
+      report_multipath off-scope False MultipathdIsRunning 'Unrelated storage worker'
+      report_multipath worker-b True '' 'Multipath is inactive'
+      if [[ "$multipath_case" == healthy ]]; then
+        report_multipath worker-a True '' 'Multipath is inactive'
+      elif [[ "$multipath_case" == unknown-reason ]]; then
+        report_multipath worker-a False UnknownCondition 'Unrecognized blocker'
+      else
+        report_multipath worker-a False MultipathdIsRunning 'Multipath is active'
+      fi
+    }
+    repair_longhorn_multipathd_on_node() {
+      printf 'repair %s\n' "$1" >>"$events"
+      [[ "$multipath_case" != repair-failed ]]
+    }
+    ensure_gke_longhorn_prerequisites() { :; }
+    ensure_longhorn_installed() { verify_longhorn_multipathd_safe; }
+    ensure_gke_longhorn_engine_execution() { :; }
+    ensure_longhorn_crypto_secret() { :; }
+    ensure_encrypted_storage_class() { :; }
+    ensure_vault_installed() {
+      verify_longhorn_multipathd_safe || return 1
+      printf 'vault\n' >>"$events"
+    }
+    initialize_and_unseal_vault() { printf 'test-root-token'; }
+    configure_vault_for_ton() { [[ "$1" == test-root-token ]]; }
+
+    case "$multipath_case" in
+      healthy|repaired)
+        ensure_baremetal_stack >"$output" 2>&1 || { cat "$output" >&2; fail "$multipath_case bootstrap failed"; }
+        assert_contains vault "$events"
+        ;;
+      *)
+        if ensure_baremetal_stack >"$output" 2>&1; then fail "$multipath_case erroneously continued"; fi
+        assert_absent vault "$events"
+        ;;
+    esac
+    case "$multipath_case" in
+      repaired)
+        [[ "$(grep -Fxc 'repair worker-a' "$events")" == 1 ]] ||
+          { cat "$events" >&2; fail 'bootstrap did not reuse the successful host verification'; }
+        ;;
+      repair-failed)
+        assert_contains 'repair worker-a' "$events"
+        ;;
+      default-off)
+        assert_absent repair "$events"
+        assert_contains 'KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true ./kubeton start' "$output"
+        assert_contains "sudo /bin/sh <<'KUBETON_MULTIPATHD_FIX'" "$output"
+        assert_contains 'rerun ./kubeton start' "$output"
+        ;;
+      *)
+        assert_absent repair "$events"
+        ;;
+    esac
+    assert_absent 'repair off-scope' "$events"
+    assert_absent 'repair worker-b' "$events"
+  )
+done
+
+# Run the actual host script against an isolated device inventory and mock
+# systemd. Each failure case must leave the real worker OS untouched.
+(
+  source "$kubeton"
+  host_dir="$test_dir/multipath-host"
+  mkdir -p "$host_dir/bin"
+  build_longhorn_multipathd_host_script |
+    sed -e '/^PATH=/d' -e "s@/sys/block@$host_dir/sys-block@g" >"$host_dir/remediate.sh"
+  cat >"$host_dir/bin/systemctl" <<'MOCK'
+#!/bin/sh
+case "$*" in
+  'show --property=LoadState --value multipathd.socket'|'show --property=LoadState --value multipathd.service')
+    printf 'loaded\n' ;;
+  'mask --now multipathd.socket'|'mask --now multipathd.service')
+    printf '%s\n' "$*" >>"$TEST_HOST_EVENTS"
+    [ "$TEST_HOST_CASE" != systemctl-failed ] ;;
+  'show --property=ActiveState --value multipathd.socket'|'show --property=ActiveState --value multipathd.service')
+    printf 'inactive\n' ;;
+  'show --property=UnitFileState --value multipathd.socket'|'show --property=UnitFileState --value multipathd.service')
+    printf 'masked\n' ;;
+  *) exit 90 ;;
+esac
+MOCK
+  cat >"$host_dir/bin/dmsetup" <<'MOCK'
+#!/bin/sh
+[ "$*" = 'table --target multipath' ] || exit 90
+if [ "$TEST_HOST_CASE" = dm-target ]; then
+  printf 'mapped-volume: 0 4096 multipath 0\n'
+fi
+MOCK
+  cat >"$host_dir/bin/pgrep" <<'MOCK'
+#!/bin/sh
+[ "$*" = '-x multipathd' ] || exit 90
+[ "$TEST_HOST_CASE" = running-process ]
+MOCK
+  chmod +x "$host_dir/bin/"*
+
+  for host_case in healthy active-map partition-map missing-uuid dm-target running-process systemctl-failed; do
+    rm -rf "$host_dir/sys-block"
+    mkdir -p "$host_dir/sys-block/dm-0/dm"
+    case "$host_case" in
+      active-map) printf '%s\n' 'mpath-36000000' >"$host_dir/sys-block/dm-0/dm/uuid" ;;
+      partition-map) printf '%s\n' 'part1-mpath-36000000' >"$host_dir/sys-block/dm-0/dm/uuid" ;;
+      missing-uuid) : ;;
+      *) printf '%s\n' 'LVM-synthetic' >"$host_dir/sys-block/dm-0/dm/uuid" ;;
+    esac
+    host_events="$host_dir/$host_case.events"
+    host_output="$host_dir/$host_case.out"
+    : >"$host_events"
+    if PATH="$host_dir/bin:$PATH" TEST_HOST_CASE="$host_case" TEST_HOST_EVENTS="$host_events" \
+      /bin/sh "$host_dir/remediate.sh" >"$host_output" 2>&1; then
+      [[ "$host_case" == healthy ]] || fail "host workaround erroneously succeeded: $host_case"
+      [[ "$(cat "$host_events")" == $'mask --now multipathd.socket\nmask --now multipathd.service' ]] ||
+        fail 'host workaround did not mask both systemd units'
+    else
+      [[ "$host_case" != healthy ]] || { cat "$host_output" >&2; fail 'host workaround failed on a safe device inventory'; }
+      case "$host_case" in
+        active-map|partition-map|missing-uuid|dm-target)
+          [[ ! -s "$host_events" ]] || fail "host workaround changed systemd with an unsafe inventory: $host_case"
+          ;;
+      esac
+    fi
+  done
+)
+
+for pod_case in Succeeded Failed; do
+  (
+    source "$kubeton"
+    manifest="$test_dir/multipath-$pod_case.yaml"
+    pod_events="$test_dir/multipath-$pod_case.events"
+    kubectl() {
+      [[ "$1" == --request-timeout=* && "$2" == -n && "$3" == "$LONGHORN_NAMESPACE" ]] ||
+        fail "unexpected repair request scope: $*"
+      shift 3
+      printf '%s\n' "$1" >>"$pod_events"
+      case "$1" in
+        create) [[ "$*" == 'create -f -' ]] || fail "unexpected repair create: $*"; cat >"$manifest" ;;
+        get|logs|delete)
+          local expected_pod
+          expected_pod="$(sed -n 's/^  name: //p' "$manifest")"
+          if [[ "$1" == logs ]]; then
+            [[ "$2" == "$expected_pod" ]] || fail "read evidence for wrong Pod: $*"
+          else
+            [[ "$2" == pod && "$3" == "$expected_pod" ]] || fail "used wrong repair Pod: $*"
+          fi
+          if [[ "$1" == get ]]; then printf '%s' "$pod_case"; fi
+          ;;
+        *) fail "unexpected repair request: $*" ;;
+      esac
+    }
+    result=0
+    repair_longhorn_multipathd_on_node worker-a >"$test_dir/multipath-pod-$pod_case.out" 2>&1 || result=$?
+    if [[ "$pod_case" == Succeeded ]]; then
+      [[ "$result" == 0 ]] || fail 'successful repair Pod blocked bootstrap'
+    else
+      [[ "$result" != 0 ]] || fail 'failed repair Pod was accepted'
+    fi
+    [[ "$(cat "$pod_events")" == $'create\nget\nlogs\ndelete' ]] ||
+      fail "repair helper did not collect evidence and clean up: $pod_case"
+    assert_contains 'nodeName: "worker-a"' "$manifest"
+    assert_contains 'automountServiceAccountToken: false' "$manifest"
+    assert_contains 'activeDeadlineSeconds: 120' "$manifest"
+  )
+done
+
 # Missing host tools can fail the very first Helm install, leaving no deployed
 # revision. Once dependencies are ready, retry that release without deleting it.
 (
