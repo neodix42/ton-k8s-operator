@@ -9,8 +9,8 @@ Download a pinned release bundle to your administration machine for your
 existing production Kubernetes cluster:
 
 ```bash
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.26/install.sh" | bash
-cd ./ton-k8s-operator-0.5.26
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.27/install.sh" | bash
+cd ./ton-k8s-operator-0.5.27
 ./kubeton
 ```
 
@@ -327,7 +327,7 @@ After installing the [prerequisites](#prerequisites), including **Helm 3**,
 download a pinned release bundle to the administration machine:
 
 ```bash
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.26/install.sh" | bash
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.27/install.sh" | bash
 ```
 
 The script:
@@ -348,7 +348,7 @@ The extracted chart already includes:
 Then follow:
 
 ```bash
-cd ./ton-k8s-operator-0.5.26
+cd ./ton-k8s-operator-0.5.27
 
 # review defaults
 ls -1 values.yaml operator-values.yaml tonnode-values.yaml kubeton
@@ -1881,8 +1881,8 @@ kubectl config current-context
 kubectl get nodes -o wide
 kubectl get storageclass
 
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.26/install.sh" | bash
-cd ton-k8s-operator-0.5.26
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.27/install.sh" | bash
+cd ton-k8s-operator-0.5.27
 ```
 
 Review `operator-values.yaml` and `tonnode-values.yaml` before installing.
@@ -2466,7 +2466,7 @@ Use the dedicated scripts to update the operator release or an individual runtim
 
 ```bash
 # A) Operator release (bumps operator + chart versions; keeps both TON runtime image tags unchanged)
-./upgrade-ton-operator.sh 0.5.26
+./upgrade-ton-operator.sh 0.5.27
 
 # B) Update only the MyTonCtrl image tag
 ./upgrade-mytonctrl-only.sh v1.0.0
@@ -2505,7 +2505,7 @@ For an operator/chart release, commit and push the versioned changes:
 ```bash
 # commit + push to main
 git add .
-git commit -m "release: 0.5.26"
+git commit -m "release: 0.5.27"
 git push origin main
 ```
 
@@ -2524,8 +2524,8 @@ Cluster upgrade workflow:
 
 ```bash
 # fetch new release installer and chart
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.26/install.sh" | bash
-cd ./ton-k8s-operator-0.5.26
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.27/install.sh" | bash
+cd ./ton-k8s-operator-0.5.27
 
 # review values before upgrade
 cat operator-values.yaml
