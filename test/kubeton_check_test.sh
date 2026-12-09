@@ -494,7 +494,7 @@ for invalid_class in missing unreadable empty-provisioner; do
 done
 assert_contains "StorageClass 'missing' is missing" "$test_dir/missing.out"
 assert_not_contains 'KUBECONFIG' "$test_dir/missing.out"
-assert_contains "'kubeton install' does not create this data StorageClass" "$test_dir/missing.out"
+assert_contains 'Kubeton needs a working data StorageClass' "$test_dir/missing.out"
 assert_contains 'TON_STORAGE_CLASS_NAME=<existing-class> ./kubeton check' "$test_dir/missing.out"
 if PATH="$fake_bin:$PATH" TON_STORAGE_CLASS_NAME=local-path KUBETON_TEST_MODE=storage-missing-local-path \
   "$kubeton" check >"$test_dir/missing-local-path.out" 2>&1; then

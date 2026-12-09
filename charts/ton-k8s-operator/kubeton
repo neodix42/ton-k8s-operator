@@ -2400,18 +2400,326 @@ node_check_print_kubernetes_access_hint() {
   echo "For local k3s access, run './kubeton setup-kubeconfig --k3s' once, then retry without sudo." >&2
 }
 
+build_native_local_pv_manifest() {
+  python3 - "$@" <<'PY_NATIVE_LOCAL_PV'
+import hashlib
+import json
+import os
+import posixpath
+import re
+import sys
+from collections import Counter
+
+
+IDENTITY = "ton-k8s-operator.neodix42.io/native-local-pv"
+LABELS = {"app.kubernetes.io/managed-by": "kubeton", IDENTITY: "true"}
+HOSTNAME_LABEL = "kubernetes.io/hostname"
+VOLUME_NAMES = ("ton-work", "ton-src", "mytoncore", "mytonctrl")
+DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+DNS_SUBDOMAIN = re.compile(rf"{DNS_LABEL}(?:\.{DNS_LABEL})*")
+QUANTITY = re.compile(
+    r"(?P<amount>[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))"
+    r"(?:[eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?"
+)
+
+
+def storage_class(name):
+    return {
+        "apiVersion": "storage.k8s.io/v1",
+        "kind": "StorageClass",
+        "metadata": {"name": name, "labels": LABELS},
+        "provisioner": "kubernetes.io/no-provisioner",
+        "reclaimPolicy": "Retain",
+        "volumeBindingMode": "WaitForFirstConsumer",
+    }
+
+
+def volume_prefix(class_name, node_name):
+    class_part = class_name.replace(".", "-")[:15].rstrip("-")
+    node_part = node_name.replace(".", "-")[:15].rstrip("-")
+    digest = hashlib.sha256(f"{class_name}/{node_name}".encode()).hexdigest()[:12]
+    return f"kubeton-{class_part}-{node_part}-{digest}"
+
+
+def local_volume(class_name, node_name, hostname, path, volume_name, size):
+    name = f"{volume_prefix(class_name, node_name)}-{volume_name}"
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+            "name": name,
+            "labels": LABELS,
+            "annotations": {f"{IDENTITY}-node": node_name},
+        },
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": size},
+            "local": {"path": posixpath.join(path, name)},
+            "persistentVolumeReclaimPolicy": "Retain",
+            "storageClassName": class_name,
+            "volumeMode": "Filesystem",
+            "nodeAffinity": {
+                "required": {
+                    "nodeSelectorTerms": [{
+                        "matchExpressions": [{
+                            "key": HOSTNAME_LABEL, "operator": "In", "values": [hostname],
+                        }],
+                    }],
+                },
+            },
+        },
+    }
+
+
+def eligible_nodes(nodes, selected_nodes):
+    hostname_counts = Counter(
+        node["metadata"].get("labels", {}).get(HOSTNAME_LABEL) for node in nodes
+    )
+    for node in sorted(nodes, key=lambda item: item["metadata"]["name"]):
+        metadata, status = node["metadata"], node.get("status", {})
+        name = metadata["name"]
+        if selected_nodes is not None and name not in selected_nodes:
+            continue
+        labels = metadata.get("labels", {})
+        system = labels.get("kubernetes.io/os", status.get("nodeInfo", {}).get("operatingSystem"))
+        spec = node.get("spec", {})
+        conditions = {condition["type"]: condition["status"] for condition in status.get("conditions", [])}
+        if system != "linux" or spec.get("unschedulable") or metadata.get("deletionTimestamp"):
+            continue
+        if conditions.get("Ready") != "True" or any(
+            conditions.get(pressure) == "True" for pressure in ("DiskPressure", "MemoryPressure", "PIDPressure")
+        ):
+            continue
+        if any(taint["effect"] in ("NoSchedule", "NoExecute") for taint in spec.get("taints", [])):
+            continue
+        hostname = labels.get(HOSTNAME_LABEL)
+        if not hostname or hostname_counts[hostname] != 1:
+            raise ValueError(f"node {name} must have a unique {HOSTNAME_LABEL} label")
+        yield name, hostname
+
+
+def main():
+    if len(sys.argv) != 7:
+        raise ValueError("expected STORAGE_CLASS NODE_PATH TON_WORK_SIZE TON_SOURCE_SIZE MYTONCORE_SIZE MYTONCTRL_SIZE")
+    _, class_name, path, *sizes = sys.argv
+    if len(class_name) > 253 or not DNS_SUBDOMAIN.fullmatch(class_name):
+        raise ValueError(f"invalid Kubernetes StorageClass name {class_name!r}")
+    if not path.startswith("/") or ".." in path.split("/") or re.search(r"[\x00-\x1f\x7f]", path):
+        raise ValueError("node path must be an absolute directory without parent traversal or control characters")
+    path = posixpath.normpath("/" + path.lstrip("/"))
+    if path == "/":
+        raise ValueError("node path cannot be the filesystem root")
+    for volume_name, size in zip(VOLUME_NAMES, sizes):
+        match = QUANTITY.fullmatch(size)
+        if not match or not any(digit in "123456789" for digit in match["amount"]):
+            raise ValueError(f"invalid or empty storage capacity for {volume_name}: {size!r}")
+
+    selected = os.getenv("KUBETON_NATIVE_PV_SELECTED_NODES")
+    selected_nodes = set(selected.split()) if selected else None
+    nodes = list(eligible_nodes(json.load(open(3, closefd=False))["items"], selected_nodes))
+    if not nodes:
+        raise ValueError("no Ready schedulable Linux nodes match the selection")
+    resources = [storage_class(class_name)]
+    for node_name, hostname in nodes:
+        resources.extend(
+            local_volume(class_name, node_name, hostname, path, volume_name, size)
+            for volume_name, size in zip(VOLUME_NAMES, sizes)
+        )
+    json.dump({"apiVersion": "v1", "kind": "List", "items": resources}, sys.stdout, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, TypeError, ValueError) as error:
+        sys.exit(f"Error: cannot build native local storage manifest: {error}")
+PY_NATIVE_LOCAL_PV
+}
+
 print_ton_storage_class_recovery_hint() {
   local storage_class="$1"
-  echo "'kubeton install' does not create this data StorageClass. List available classes with 'kubectl get storageclass'." >&2
+  echo "List available classes with 'kubectl get storageclass'. Kubeton needs a working data StorageClass before continuing." >&2
   if [[ "$storage_class" == local-path ]]; then
     echo "On K3s, check the bundled local-storage add-on with 'kubectl -n kube-system describe addon local-storage'." >&2
     echo "If local-storage was disabled, re-enable it on the K3s servers if local-path is the intended backend." >&2
-    echo "On other Kubernetes distributions, install Rancher's Local Path Provisioner if you intend to use local-path." >&2
+    echo "On vanilla Kubernetes, run './kubeton check' or './kubeton install' interactively to offer native local PV setup." >&2
   fi
   echo "For new claims, provision the intended class or set tonNode.storage.storageClassName in ${TON_VALUES_FILE} to an available class." >&2
   echo "To check a different class, run 'TON_STORAGE_CLASS_NAME=<existing-class> ./kubeton check' with its actual name." >&2
   echo "For existing PVCs using the missing class, restore that class and its provisioner. Changing values does not migrate existing PVCs." >&2
 }
+
+confirm_native_local_pv_setup() {
+  local root="$1" answer
+  printf 'The local-path provisioner is unavailable. Set up native local PVs under %s on eligible TON nodes now? [y/N]: ' "$root" >/dev/tty 2>/dev/null || return 1
+  IFS= read -r answer </dev/tty || return 1
+  case "$answer" in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+build_native_local_pv_jobs() {
+  python3 - "$@" <<'PY_NATIVE_LOCAL_JOBS'
+import json
+import sys
+from collections import defaultdict
+
+plan_file, inventory_file, namespace, session, minimum_kib = sys.argv[1:]
+identity = "ton-k8s-operator.neodix42.io/native-local-pv"
+with open(plan_file) as plan, open(inventory_file) as inventory:
+    volumes = json.load(plan)["items"][1:]
+    existing_volumes = json.load(inventory)["items"]
+
+by_node = defaultdict(list)
+existing_by_name = {pv["metadata"]["name"]: pv for pv in existing_volumes}
+existing_paths = defaultdict(list)
+for pv in existing_volumes:
+    metadata = pv["metadata"]
+    spec = pv["spec"]
+    if spec.get("storageClassName") == "local-path" and metadata.get("labels", {}).get(identity) != "true":
+        sys.exit(f"Error: existing PV {metadata['name']} uses local-path. Restore its original provisioner or storage class before continuing.")
+    source = spec.get("local") or spec.get("hostPath") or {}
+    if source.get("path"):
+        existing_paths[source["path"]].append(metadata["name"])
+
+for volume in volumes:
+    metadata = volume["metadata"]
+    name = metadata["name"]
+    spec = volume["spec"]
+    for other in existing_paths[spec["local"]["path"]]:
+        if other != name:
+            sys.exit(f"Error: PV {other} already references {spec['local']['path']}.")
+    if name in existing_by_name:
+        current = existing_by_name[name]
+        keys = ("storageClassName", "capacity", "accessModes", "local", "nodeAffinity", "persistentVolumeReclaimPolicy")
+        if current["metadata"].get("labels", {}).get(identity) != "true" or any(
+            current["spec"].get(key) != spec.get(key) for key in keys
+        ):
+            sys.exit(f"Error: existing PV {name} does not match the local storage plan.")
+    by_node[metadata["annotations"][identity + "-node"]].append(volume)
+
+jobs = []
+for index, (node, volumes_on_node) in enumerate(by_node.items()):
+    if all(pv["metadata"]["name"] in existing_by_name for pv in volumes_on_node):
+        continue
+    mounts = []
+    host_volumes = []
+    for ordinal, pv in enumerate(volumes_on_node):
+        name = f"volume-{ordinal}"
+        mounts.append({"name": name, "mountPath": f"/storage/{name}", "readOnly": True})
+        host_volumes.append({"name": name, "hostPath": {"type": "DirectoryOrCreate", "path": pv["spec"]["local"]["path"]}})
+    jobs.append({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": f"kubeton-local-pv-{session}-{index}", "namespace": namespace,
+                     "labels": {identity + "-setup": session}, "annotations": {identity + "-node": node}},
+        "spec": {"activeDeadlineSeconds": 120, "backoffLimit": 0, "ttlSecondsAfterFinished": 300,
+                 "template": {"spec": {
+                     "nodeSelector": {"kubernetes.io/os": "linux"},
+                     "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                         "nodeSelectorTerms": [{"matchFields": [{"key": "metadata.name", "operator": "In", "values": [node]}]}]
+                     }}},
+                     "automountServiceAccountToken": False, "restartPolicy": "Never", "volumes": host_volumes,
+                     "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}, "runAsNonRoot": True, "runAsUser": 65534},
+                     "containers": [{"name": "check-paths", "image": "busybox:1.36", "volumeMounts": mounts,
+                                     "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                         "capabilities": {"drop": ["ALL"]}},
+                                     "command": ["sh", "-ec", "for path in /storage/*; do\n"
+                                                 "  available=$(df -Pk \"$path\" | awk 'NR == 2 {print $4}')\n"
+                                                 "  if ! [ \"$available\" -ge \"$1\" ]; then\n"
+                                                 "    echo \"$path has $available KiB available, needs $1 KiB\" >&2; exit 1\n"
+                                                 "  fi\n"
+                                                 "done", "check-paths", minimum_kib]}],
+                 }}},
+    })
+print(json.dumps({"apiVersion": "v1", "kind": "List", "items": jobs}))
+PY_NATIVE_LOCAL_JOBS
+}
+
+publish_native_local_pvs() {
+  python3 - "$@" <<'PY_NATIVE_LOCAL_PUBLISH'
+import json
+import sys
+
+plan_file, existing_file, jobs_file, results_file, output_dir, replicas = sys.argv[1:]
+identity = "ton-k8s-operator.neodix42.io/native-local-pv"
+with open(plan_file) as plan, open(existing_file) as inventory, open(jobs_file) as jobs, open(results_file) as results:
+    storage, *volumes = json.load(plan)["items"]
+    existing = {item["metadata"]["name"] for item in json.load(inventory)["items"]}
+    completed = {job["metadata"]["name"] for job in json.load(results)["items"] if job.get("status", {}).get("succeeded")}
+    failed = {job["metadata"]["annotations"][identity + "-node"] for job in json.load(jobs)["items"]
+              if job["metadata"]["name"] not in completed}
+
+volumes = [pv for pv in volumes if pv["metadata"]["annotations"][identity + "-node"] not in failed]
+for node in sorted(failed):
+    print(f"Skipping {node}: its local PV directories were not prepared or lack disk space.", file=sys.stderr)
+if len(volumes) < int(replicas) * 4:
+    sys.exit(f"Error: only {len(volumes) // 4} nodes have prepared local storage, need {replicas} for this TON fleet.")
+
+new_volumes = [volume for volume in volumes if volume["metadata"]["name"] not in existing]
+
+with open(f"{output_dir}/storage.json", "w") as output:
+    json.dump(storage, output)
+with open(f"{output_dir}/volumes.json", "w") as output:
+    json.dump({"apiVersion": "v1", "kind": "List", "items": new_volumes}, output)
+print(len(volumes))
+PY_NATIVE_LOCAL_PUBLISH
+}
+
+setup_native_local_path() (
+  local root="${KUBETON_NATIVE_LOCAL_PV_ROOT:-/var/lib/kubeton/local-pv}" version namespace workspace session selector count
+  local work source core ctrl minimum_kib selected="" batch_timeout=125s
+  local job_label='ton-k8s-operator.neodix42.io/native-local-pv-setup'
+  version="$(kubectl version -o json)" || return 1
+  python3 -c 'import json, sys; sys.exit("k3s" in json.load(sys.stdin)["serverVersion"]["gitVersion"].lower())' \
+    <<<"$version" || return 1
+  confirm_native_local_pv_setup "$root" || return 1
+
+  work="$(resolve_effective_tonnode_path_scalar storage.tonWorkSize)" || return 1
+  source="$(resolve_effective_tonnode_path_scalar storage.tonSourceSize)" || return 1
+  core="$(resolve_effective_tonnode_path_scalar storage.myTonCoreSize)" || return 1
+  ctrl="$(resolve_effective_tonnode_path_scalar storage.myTonCtrlSize)" || return 1
+  minimum_kib=$(((KUBETON_NODE_CHECK_TON_DATA_BYTES + KUBETON_NODE_CHECK_DISK_HEADROOM_BYTES + 1023) / 1024))
+  namespace="$(resolve_tonnode_namespace_from_values)"
+  kubectl get namespace "$namespace" >/dev/null || return 1
+  selector="${KUBETON_NODE_CHECK_SCOPE_SELECTOR:-}"
+  if [[ -n "$selector" ]]; then
+    selected="$(kubectl get nodes -l "$selector" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')" || return 1
+    if [[ -z "$selected" ]]; then
+      echo "Error: no nodes match the TON storage setup selector '$selector'." >&2
+      return 1
+    fi
+  fi
+  workspace="$(mktemp -d -t kubeton-local-pv.XXXXXX)" || return 1
+  session="${workspace##*.}"
+  session="${session,,}"
+  trap 'rm -rf -- "$workspace"' EXIT
+  kubectl get nodes -o json >"$workspace/nodes.json" || return 1
+  kubectl get pv -o json >"$workspace/existing.json" || return 1
+  KUBETON_NATIVE_PV_SELECTED_NODES="$selected" build_native_local_pv_manifest local-path "$root" "$work" "$source" "$core" "$ctrl" \
+    3<"$workspace/nodes.json" >"$workspace/plan.json" || return 1
+  build_native_local_pv_jobs "$workspace/plan.json" "$workspace/existing.json" "$namespace" "$session" "$minimum_kib" \
+    >"$workspace/jobs.json" || return 1
+
+  if python3 -c 'import json, sys; sys.exit(not bool(json.load(sys.stdin)["items"]))' <"$workspace/jobs.json"; then
+    kubectl create --dry-run=server -f "$workspace/jobs.json" >/dev/null || return 1
+    kubectl create -f "$workspace/jobs.json" || return 1
+    if ! kubectl -n "$namespace" wait --for=condition=Complete job -l "$job_label=$session" --timeout="$batch_timeout"; then
+      kubectl -n "$namespace" describe job -l "$job_label=$session" >&2 || true
+    fi
+    kubectl -n "$namespace" get jobs -l "$job_label=$session" -o json >"$workspace/results.json" || return 1
+    kubectl -n "$namespace" delete jobs -l "$job_label=$session" --wait=false >/dev/null || true
+  else
+    printf '{"items":[]}\n' >"$workspace/results.json"
+  fi
+  count="$(publish_native_local_pvs "$workspace/plan.json" "$workspace/existing.json" "$workspace/jobs.json" "$workspace/results.json" \
+    "$workspace" "$(resolve_ton_replicas_for_node_check)")" || return 1
+  kubectl create --dry-run=server -f "$workspace/storage.json" >/dev/null || return 1
+  if python3 -c 'import json, sys; sys.exit(not bool(json.load(sys.stdin)["items"]))' <"$workspace/volumes.json"; then
+    kubectl create --dry-run=server -f "$workspace/volumes.json" >/dev/null || return 1
+    kubectl create -f "$workspace/volumes.json" || return 1
+  fi
+  kubectl create -f "$workspace/storage.json" || return 1
+  printf '[storage] Native local-path StorageClass is ready with %s PersistentVolumes.\n' "$count"
+)
 
 # Match the operator's selection order when the configured data StorageClass is
 # omitted: preferred local classes, Longhorn, sorted defaults, sorted fallback.
@@ -2520,6 +2828,9 @@ node_check_set_storage_disk_requirements() {
         && should_bootstrap_baremetal && ! cluster_is_k3d; then
         provisioner=driver.longhorn.io
         planned="planned by bootstrap; "
+      elif [[ "$storage_class" == local-path && "${KUBETON_OFFER_NATIVE_LOCAL_PV:-false}" == true ]] \
+        && setup_native_local_path; then
+        provisioner=kubernetes.io/no-provisioner
       else
         echo "Error: TON data StorageClass '${storage_class}' is missing or its provisioner cannot be read; cannot determine node disk requirements." >&2
         print_ton_storage_class_recovery_hint "$storage_class"
@@ -24797,7 +25108,11 @@ print(replicas, adnl, quic, *names)
 
 main() {
   local command="${1:-help}"
+  local KUBETON_OFFER_NATIVE_LOCAL_PV=false
   shift || true
+  if [[ ( "$command" == check || "$command" == install ) && -t 0 ]]; then
+    KUBETON_OFFER_NATIVE_LOCAL_PV=true
+  fi
 
   case "$command" in
     completion) run_completion "$@"; return $? ;;

@@ -504,6 +504,16 @@ values when omitted (`local-path` in the shipped defaults). An explicit
 `TON_STORAGE_CLASS_NAME=<class>` environment variable overrides the values file.
 `TON_STORAGE_CLASS_NAME=auto` disables that override, preserving the values-file
 class; an empty or null class in the values file enables operator auto-detection.
+
+On vanilla Kubernetes, an interactive `kubeton check` or `kubeton install`
+offers to set up native local storage when the configured `local-path` class
+is missing. Accepting the prompt prepares four `ReadWriteOnce` local volumes
+per eligible node using the TON data sizes below. The setup checks free space
+at the volume paths. It uses `/var/lib/kubeton/local-pv` by default, or the
+absolute path in `KUBETON_NATIVE_LOCAL_PV_ROOT` on each node. The volumes use
+`Retain` and `WaitForFirstConsumer`. This prepares the TON data claims. The
+encrypted key-bundle StorageClass remains a separate prerequisite.
+
 With the defaults,
 each TON replica requests `760Gi` of data PVC capacity:
 
