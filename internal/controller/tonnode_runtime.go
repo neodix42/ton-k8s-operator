@@ -138,6 +138,9 @@ func desiredRestoreNodeBootstrapInitContainer(main corev1.Container) corev1.Cont
 }
 
 func validateRuntimeSpec(tonNode *tonv1alpha1.TonNode) string {
+	if message := validateDMZSpec(tonNode); message != "" {
+		return message
+	}
 	if message := validateJemallocSpec(tonNode); message != "" {
 		return message
 	}

@@ -192,9 +192,17 @@ bundle and does not install a Kubernetes distribution. Local development tools
 are optional and are covered under [Local Development and Testing](#local-development-and-testing-k3d).
 
 - `kubectl` configured to access the target cluster
+- **containerd 2.3.8 or later** on workers running TON pods
 - Helm 3 installed locally (`helm version`); required by `install.sh` to download the chart
 - Bash, Python 3, OpenSSL and `tar`
 - `curl` or `wget` to download the installer
+
+Check the `CONTAINER-RUNTIME` column in `kubectl get nodes -o wide` before
+deploying. On K3s, use a release that bundles containerd 2.3.8 or later and
+verify the `Server` version with `sudo k3s ctr version` on each TON worker.
+Containerd 2.3.8 fixes an AppArmor policy issue that can prevent Supervisor
+from signaling the validator during a restart.
+[containerd 2.3.8 release notes](https://github.com/containerd/containerd/releases/tag/v2.3.8)
 
 For private workers or a DMZ, also complete the
 [TON networking prerequisites](#bare-metal-dmz-and-vpn-networking) before starting TON.
@@ -2173,8 +2181,8 @@ firewall/DNAT rules, or explicitly provision a UDP-capable layer-4 endpoint.
 See the [TON container ports](https://github.com/ton-blockchain/ton/blob/master/docker/README.md#configuration)
 and [Kubernetes Ingress scope](https://kubernetes.io/docs/concepts/services-networking/ingress/).
 
-For NAT workers, the advertised `tonNode.network.publicIP` and configured
-validator/QUIC ports must match the public forwarding. Keep worker placement,
+For direct forwarding to NAT workers, the advertised `tonNode.network.publicIP`
+and configured validator/QUIC ports must match the public forwarding. Keep worker placement,
 outbound SNAT and return routing consistent with that public endpoint; a VPN
 default route must not divert TON traffic through a different public endpoint.
 One UDP endpoint must route to one
@@ -2219,6 +2227,49 @@ ongoing synchronization and fresh masterchain progress. Verify the actual
 advertised addresses and UDP forwarding from outside the DMZ. A Ready pod,
 downloaded dump, passing `kubeton check`, or successful UDP `nc` invocation
 alone does not prove peer connectivity or sustained synchronization.
+
+#### One public IPv4 for a K3s fleet
+
+Run `setup-dmz` against an existing TonNode using the updated operator and K3s
+ServiceLB. The command isolates the TON Services in a dedicated ServiceLB node
+pool. Run it on the control-plane node or select a node with `--gateway-node`.
+
+```bash
+./kubeton setup-dmz PUBLIC_IPV4
+```
+
+Replace `PUBLIC_IPV4` with the Internet-routable IPv4 TON peers will use. With
+the default ports, ordinal `0` advertises UDP `30001` and `31001`, ordinal `1`
+uses `30002` and `31002`, and so on. The operator reconciles a UDP Service per
+ordinal and preserves the same port assignments when scaling. The command
+prints the internal address of the selected ingress node and the port map for
+the perimeter administrator. Route the public IPv4 to that node or forward
+each listed UDP port to the same UDP port on the ingress node. Existing
+validators roll over to the new endpoints with their existing PVCs and keys.
+
+An upstream gateway can be a router outside Kubernetes on the same DMZ subnet.
+Use the public IPv4 as the positional argument and its private next-hop address
+as `--gateway-ip`, for example:
+
+```bash
+./kubeton setup-dmz PUBLIC_IPV4 --gateway-node CONTROL_PLANE --gateway-ip 172.16.236.1
+```
+
+That router needs working egress routes and NAT for the TON workers or pod
+subnets, inbound forwarding to the selected Kubernetes node, and a path for
+DMZ validators to reach the public endpoints from inside the subnet. On stock
+K3s, kubeton uses the existing egress routing. On clusters already configured
+with Cilium Egress Gateway, `--egress-node NODE` installs a fleet-specific
+policy for public IPv4 egress through a Kubernetes node. The upstream network
+still needs to route or translate traffic through the advertised public IP.
+When retiring that fleet, remove its cluster-scoped Cilium policy with
+`kubectl delete ciliumegressgatewaypolicy kubeton-dmz.NAMESPACE.TONNODE`.
+[K3s load balancer pools](https://docs.k3s.io/networking/networking-services#creating-servicelb-node-pools)
+· [Cilium Egress Gateway](https://docs.cilium.io/en/stable/network/egress-gateway/egress-gateway/)
+
+Verify both UDP protocols at each public endpoint from outside the DMZ. If
+validators inside the DMZ use those same public endpoints, verify their path
+through the router as well. Benchmark gateway bandwidth for the whole fleet.
 
 ### How TON Storage Is Placed
 

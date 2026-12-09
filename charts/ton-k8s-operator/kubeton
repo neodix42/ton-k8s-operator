@@ -251,6 +251,7 @@ Commands:
   completion bash     Print Bash Tab completion. Enable with: source <(./kubeton completion bash)
   cluster-info         Identify the selected Kubernetes distribution, server version, context and kubeconfig.
   setup-kubeconfig     Save private client access: --k3s or --from FILE [--force].
+  setup-dmz            Configure per-validator UDP forwarding: PUBLIC_IP [--gateway-node NODE] [--gateway-ip PRIVATE_IP].
   check                Check schedulable nodes against TON CPU, memory, disk, and pressure prerequisites.
   install              Install or upgrade operator and retain a local launch evidence bundle.
   start                Ensure VictoriaLogs/metrics, start TON fleet, archive launch evidence, and wait for completed MyTonCtrl bootstrap.
@@ -299,7 +300,7 @@ _kubeton_complete() {
 
   case "$COMP_CWORD:$command:$subcommand" in
     1:*)
-      choices='add backup-fleet backup-keys check cluster-info completion del drop exec exec-mtc grafana help install logs prometheus purge recreate restore-fleet restore-keys setup-kubeconfig start status stop uninstall upgrade verify wallet --help -h'
+      choices='add backup-fleet backup-keys check cluster-info completion del drop exec exec-mtc grafana help install logs prometheus purge recreate restore-fleet restore-keys setup-dmz setup-kubeconfig start status stop uninstall upgrade verify wallet --help -h'
       ;;
     2:completion:*) choices=bash ;;
     2:grafana:*|2:prometheus:*) choices='start stop' ;;
@@ -308,6 +309,7 @@ _kubeton_complete() {
     2:logs:*) choices=expose ;;
     *:logs:expose) choices='--port --public-host'; first_arg=3 ;;
     *:setup-kubeconfig:*) choices='--from --k3s --force' ;;
+    *:setup-dmz:*) choices='--gateway-node --gateway-ip --egress-node' ;;
     *:backup-keys:*) max_paths=1 ;;
     *:backup-fleet:*) choices=--passphrase-file; max_paths=1 ;;
     *:restore-fleet:*)
@@ -332,7 +334,7 @@ _kubeton_complete() {
       used["$word"]=1
       case "$word" in
         --from|--passphrase-file|--public-ips) value_pending=file ;;
-        --port|--public-host|--to-node|--storage-class|--bundle-storage-class|--node-selector) value_pending=literal ;;
+        --port|--public-host|--to-node|--storage-class|--bundle-storage-class|--node-selector|--gateway-node|--gateway-ip|--egress-node) value_pending=literal ;;
       esac
     else
       positionals=$((positionals + 1))
@@ -24528,6 +24530,251 @@ run_exec_mtc() {
   print_aligned_table_3col "server name" "pod name" "exit code" "${table_rows[@]}"
 }
 
+run_setup_dmz_egress() {
+  local namespace="$1" fleet="$2" gateway_node="$3"
+  shift 3
+  local cilium_settings gateway_status gateway_hostname gateway_ready matching_node owner
+  local policy_name="kubeton-dmz.${namespace}.${fleet}"
+  local kind="ciliumegressgatewaypolicies.cilium.io"
+
+  cilium_settings="$(kubectl -n kube-system get configmap cilium-config \
+    -o 'jsonpath={.data.enable-egress-gateway}{"|"}{.data.enable-bpf-masquerade}{"|"}{.data.kube-proxy-replacement}')" || return 1
+  if [[ "$cilium_settings" != "true|true|true" ]]; then
+    echo "Error: Cilium egress gateway, BPF masquerading and kube-proxy replacement must already be enabled." >&2
+    return 1
+  fi
+
+  gateway_status="$(kubectl get node "$gateway_node" \
+    -o 'jsonpath={.metadata.labels.kubernetes\.io/hostname}{" "}{.status.conditions[?(@.type=="Ready")].status}')" || return 1
+  read -r gateway_hostname gateway_ready <<< "$gateway_status"
+  if [[ -z "$gateway_hostname" || "$gateway_ready" != "True" ]]; then
+    echo "Error: Cilium egress gateway node ${gateway_node} must be Ready and have a kubernetes.io/hostname label." >&2
+    return 1
+  fi
+
+  matching_node="$(kubectl get nodes -l "kubernetes.io/hostname=${gateway_hostname}" \
+    -o 'jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}')" || return 1
+  if [[ "$matching_node" != "$gateway_node" ]]; then
+    echo "Error: kubernetes.io/hostname=${gateway_hostname} must identify only ${gateway_node}." >&2
+    return 1
+  fi
+
+  owner="$(kubectl get "$kind" "$policy_name" --ignore-not-found \
+    -o 'jsonpath={.metadata.name}{" "}{.metadata.labels.app\.kubernetes\.io/managed-by}')" || return 1
+  if [[ -n "$owner" && "$owner" != "$policy_name kubeton" ]]; then
+    echo "Error: Cilium egress policy ${policy_name} exists and is not managed by kubeton." >&2
+    return 1
+  fi
+
+  kubectl apply "$@" -f - <<EOF_POLICY
+apiVersion: cilium.io/v2
+kind: CiliumEgressGatewayPolicy
+metadata:
+  name: "${policy_name}"
+  labels:
+    app.kubernetes.io/managed-by: kubeton
+spec:
+  selectors:
+  - podSelector:
+      matchLabels:
+        app.kubernetes.io/name: ton-node
+        app.kubernetes.io/instance: "${fleet}"
+        io.kubernetes.pod.namespace: "${namespace}"
+  destinationCIDRs:
+  - "0.0.0.0/0"
+  excludedCIDRs:
+  - "10.0.0.0/8"
+  - "100.64.0.0/10"
+  - "127.0.0.0/8"
+  - "169.254.0.0/16"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+  - "224.0.0.0/4"
+  egressGateway:
+    nodeSelector:
+      matchLabels:
+        kubernetes.io/hostname: "${gateway_hostname}"
+EOF_POLICY
+}
+
+run_setup_dmz() {
+  local public_ip="${1:-}" gateway_node="" gateway_ip="" egress_node=""
+  local ns name version_json nodes_json fleet_json selection node_ip ports replicas adnl quic ordinal services
+  local pool_label='lbpool.svccontroller.k3s.cattle.io/kubeton-dmz'
+  local annotation='ton-k8s-operator.neodix42.io'
+  local usage='Usage: kubeton setup-dmz PUBLIC_IP [--gateway-node NODE] [--gateway-ip PRIVATE_IP] [--egress-node NODE]'
+  if [[ "$public_ip" == --help || "$public_ip" == -h ]]; then
+    echo "$usage"
+    return 0
+  fi
+  [[ -n "$public_ip" ]] || { echo "$usage" >&2; return 1; }
+  shift
+  while (( $# )); do
+    if (( $# < 2 )) || [[ -z "$2" || "$2" == --* ]]; then
+      echo "$usage" >&2
+      return 1
+    fi
+    case "$1" in
+      --gateway-node) gateway_node="$2" ;;
+      --gateway-ip) gateway_ip="$2" ;;
+      --egress-node) egress_node="$2" ;;
+      *) echo "$usage" >&2; return 1 ;;
+    esac
+    shift 2
+  done
+  if [[ -n "$gateway_ip" && -n "$egress_node" ]]; then
+    echo 'Error: choose an existing external gateway or a Cilium egress node.' >&2
+    return 1
+  fi
+  require_bin python3
+  if ! python3 - "$public_ip" "$gateway_ip" <<'PY'
+import ipaddress
+import sys
+
+try:
+    public = ipaddress.IPv4Address(sys.argv[1])
+    if not public.is_global or public.is_multicast:
+        raise ValueError("PUBLIC_IP must be a public unicast IPv4 address")
+    if sys.argv[2]:
+        gateway = ipaddress.IPv4Address(sys.argv[2])
+        private = (ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+        if not any(gateway in network for network in private):
+            raise ValueError("--gateway-ip must be the private IPv4 of the upstream router")
+except ValueError as error:
+    sys.exit(f"Error: {error}")
+PY
+  then
+    return 1
+  fi
+
+  ns="$(resolve_tonnode_namespace_from_values)"
+  name="$(resolve_tonnode_name_from_values)"
+  version_json="$(kubectl version -o json)" || return 1
+  if ! python3 -c '
+import json, re, sys
+version = json.load(sys.stdin).get("serverVersion", {}).get("gitVersion", "")
+match = re.fullmatch(r"v1\.(\d+)\.(\d+)\+k3s\d+", version)
+minimum = {34: 12, 35: 9, 36: 5, 37: 1}
+if not match:
+    sys.exit("Error: setup-dmz requires K3s with ServiceLB node pool support.")
+minor, patch = map(int, match.groups())
+if minor < 34 or patch < minimum.get(minor, 0):
+    sys.exit("Error: this K3s version is too old for isolated ServiceLB node pools.")
+' <<<"$version_json"; then
+    return 1
+  fi
+
+  nodes_json="$(kubectl get nodes -o json)" || return 1
+  selection="$(python3 -c '
+import ipaddress, json, sys
+
+requested, local_name, pool = sys.argv[1:]
+nodes = json.load(sys.stdin)["items"]
+control_planes = [node for node in nodes if any(
+    label in node["metadata"].get("labels", {}) for label in (
+        "node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"
+    )
+)]
+if requested:
+    candidates = [node for node in nodes if node["metadata"]["name"] == requested]
+else:
+    candidates = [node for node in control_planes if node["metadata"]["name"] == local_name]
+    if not candidates and len(control_planes) == 1:
+        candidates = control_planes
+if len(candidates) != 1:
+    sys.exit("Error: select the ingress node using --gateway-node NODE.")
+
+node = candidates[0]
+name = node["metadata"]["name"]
+labels = node["metadata"].get("labels", {})
+allow = "svccontroller.k3s.cattle.io/enablelb"
+if any(allow in member["metadata"].get("labels", {}) for member in nodes) and labels.get(allow) != "true":
+    sys.exit("Error: the gateway node is outside the cluster ServiceLB allowlist.")
+if any(member["metadata"]["name"] != name and (
+    member["metadata"].get("labels", {}).get(pool) == "true" or
+    member["metadata"].get("labels", {}).get("svccontroller.k3s.cattle.io/lbpool") == "kubeton-dmz"
+) for member in nodes):
+    sys.exit("Error: the kubeton-dmz pool already selects another node.")
+if node.get("spec", {}).get("unschedulable") or not any(
+    cond["type"] == "Ready" and cond["status"] == "True" for cond in node.get("status", {}).get("conditions", [])
+):
+    sys.exit("Error: the selected ingress node must be Ready and schedulable.")
+for addr in node["status"].get("addresses", []):
+    if addr["type"] == "InternalIP":
+        try:
+            print(name, ipaddress.IPv4Address(addr["address"]))
+            break
+        except ValueError:
+            continue
+else:
+    sys.exit("Error: the selected ingress node has no internal IPv4 address.")
+' "$gateway_node" "$(hostname -s)" "$pool_label" <<<"$nodes_json")" || return 1
+  read -r gateway_node node_ip <<<"$selection"
+
+  fleet_json="$(kubectl -n "$ns" get tonnodes.ton.ton.org "$name" -o json)" || return 1
+  ports="$(python3 -c '
+import json, sys
+
+fleet = json.load(sys.stdin)
+spec = fleet["spec"]
+replicas = spec.get("replicas", 1)
+network = spec.get("network", {})
+adnl = network.get("validatorPort", 30001)
+quic = network.get("quicPort", 31001)
+if replicas < 1:
+    sys.exit("Error: the selected TonNode has no replicas.")
+if min(adnl, quic) < 1 or max(adnl, quic) + replicas - 1 > 65535 or abs(adnl - quic) < replicas:
+    sys.exit("Error: the requested replica count causes overlapping UDP ports or exceeds port 65535.")
+if network.get("publicIP") not in (None, "", sys.argv[1]):
+    sys.exit("Error: spec.network.publicIP conflicts with the requested public address.")
+if any(item.get("name") in {"PUBLIC_IP", "VALIDATOR_PORT", "QUIC_PORT", "KUBETON_DMZ_POD_NAME"} for item in spec.get("env", [])):
+    sys.exit("Error: remove explicit PUBLIC_IP, VALIDATOR_PORT and QUIC_PORT environment overrides first.")
+print(replicas, adnl, quic)
+' "$public_ip" <<<"$fleet_json")" || return 1
+  read -r replicas adnl quic <<<"$ports"
+
+  kubectl label node "$gateway_node" "$pool_label=true" --dry-run=server >/dev/null || return 1
+  kubectl -n "$ns" annotate "tonnodes.ton.ton.org/$name" \
+    "$annotation/dmz-public-ip=$public_ip" "$annotation/dmz-ports=contiguous" \
+    --overwrite --dry-run=server >/dev/null || return 1
+  if [[ -n "$egress_node" ]]; then
+    run_setup_dmz_egress "$ns" "$name" "$egress_node" --dry-run=server || return 1
+    run_setup_dmz_egress "$ns" "$name" "$egress_node" || return 1
+  fi
+  kubectl label node "$gateway_node" "$pool_label=true" || return 1
+  kubectl -n "$ns" annotate "tonnodes.ton.ton.org/$name" \
+    "$annotation/dmz-public-ip=$public_ip" "$annotation/dmz-ports=contiguous" --overwrite || return 1
+
+  printf 'Ingress node: %s (%s)\n' "$gateway_node" "$node_ip"
+  if [[ -n "$gateway_ip" ]]; then
+    printf 'External router: %s (existing TON egress routing required)\n' "$gateway_ip"
+  elif [[ -z "$egress_node" ]]; then
+    echo 'Using existing cluster egress routing. Route TON UDP through the public gateway.'
+  fi
+  printf 'Forward or route these public UDP endpoints to %s on the same ports:\n' "$node_ip"
+  for (( ordinal = 0; ordinal < replicas; ordinal++ )); do
+    printf '  %s-%d  ADNL %s:%d  QUIC %s:%d\n' \
+      "$name" "$ordinal" "$public_ip" "$((adnl + ordinal))" "$public_ip" "$((quic + ordinal))"
+  done
+  local timeout="${KUBETON_DMZ_ROLLOUT_TIMEOUT:-15m}"
+  kubectl -n "$ns" wait \
+    --for="jsonpath={.spec.template.metadata.annotations.ton-k8s-operator\.neodix42\.io/dmz-public-ip}=$public_ip" \
+    "statefulset/$name" --timeout=90s || {
+    echo 'Error: the operator did not update the StatefulSet for DMZ routing. Check the TonNode status and operator version.' >&2
+    return 1
+  }
+  kubectl -n "$ns" rollout status "statefulset/$name" --timeout="$timeout" || return 1
+  services="$(kubectl -n "$ns" get services \
+    -l "$annotation/dmz-endpoint=true,app.kubernetes.io/instance=$name" -o json)" || return 1
+  if ! python3 -c 'import json, sys; sys.exit(len(json.load(sys.stdin)["items"]) != int(sys.argv[1]))' \
+    "$replicas" <<<"$services"; then
+    echo 'Error: the number of DMZ Services does not match the replica count.' >&2
+    return 1
+  fi
+  kubectl -n "$ns" wait --for='jsonpath={.status.loadBalancer.ingress[0].ip}' service \
+    -l "$annotation/dmz-endpoint=true,app.kubernetes.io/instance=$name" --timeout="$timeout"
+}
+
 main() {
   local command="${1:-help}"
   shift || true
@@ -24535,12 +24782,20 @@ main() {
   case "$command" in
     completion) run_completion "$@"; return $? ;;
     setup-kubeconfig) run_setup_kubeconfig "$@"; return $? ;;
+    setup-dmz)
+      if [[ "${1:-}" != --help && "${1:-}" != -h && $# -gt 0 ]]; then
+        configure_kubernetes_access || return 1
+      fi
+      ;;
     cluster-info|check|install|bootstrap-baremetal|start|upgrade|prometheus|grafana|add|del|recreate|backup-keys|restore-keys|backup-fleet|restore-fleet|wallet|main-wallet|stop|drop|uninstall|purge|verify|status|logs|exec|exec-mtc)
       configure_kubernetes_access || return 1
       ;;
   esac
 
   case "$command" in
+    setup-dmz)
+      run_setup_dmz "$@"
+      ;;
     cluster-info)
       run_cluster_info "$@"
       ;;

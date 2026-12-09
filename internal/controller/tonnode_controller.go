@@ -117,7 +117,8 @@ var (
 // TonNodeReconciler reconciles a TonNode object
 type TonNodeReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme    *runtime.Scheme
+	apiReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=ton.ton.org,resources=tonnodes,verbs=get;list;watch;create;update;patch;delete
@@ -183,6 +184,9 @@ func (r *TonNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.reconcileHeadlessService(ctx, &tonNode, serviceName); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.reconcileDMZServices(ctx, &tonNode); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	sts, err := r.reconcileStatefulSet(ctx, &tonNode, serviceName, storageClassName)
 	if err != nil {
@@ -226,6 +230,7 @@ func (r *TonNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *TonNodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&tonv1alpha1.TonNode{}).
 		Owns(&appsv1.StatefulSet{}).
@@ -302,6 +307,9 @@ func (r *TonNodeReconciler) reconcileStatefulSet(
 		placementJSON, err := json.Marshal(placementSpec)
 		if err != nil {
 			return err
+		}
+		if dmzRoutingEnabled(tonNode) {
+			placementJSON = append(placementJSON, tonNode.Annotations[dmzPublicIPAnnotation]...)
 		}
 		specHash := fmt.Sprintf("%x", sha256.Sum256(placementJSON))
 		previousSpecHash := annotationValue(sts.Annotations, stickyPlacementSpecHashAnnotationKey)
@@ -661,7 +669,8 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 	}
 	if hostPortsEnabled(tonNode) {
 		for i := range containerPorts {
-			if containerPorts[i].Name == "console-tcp" {
+			if containerPorts[i].Name == "console-tcp" ||
+				(dmzRoutingEnabled(tonNode) && containerPorts[i].Protocol == corev1.ProtocolUDP) {
 				continue
 			}
 			containerPorts[i].HostPort = containerPorts[i].ContainerPort
@@ -801,8 +810,16 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 	}
 
 	configureJemallocProfiling(tonNode, &podSpec.Containers[0])
+	configureDMZRuntime(tonNode, &podSpec.Containers[0])
+	metadata := metav1.ObjectMeta{Labels: labels}
+	if dmzRoutingEnabled(tonNode) {
+		metadata.Annotations = map[string]string{
+			dmzPublicIPAnnotation: tonNode.Annotations[dmzPublicIPAnnotation],
+			dmzPortsAnnotation:    tonNode.Annotations[dmzPortsAnnotation],
+		}
+	}
 	return corev1.PodTemplateSpec{
-		ObjectMeta: metav1.ObjectMeta{Labels: labels},
+		ObjectMeta: metadata,
 		Spec:       podSpec,
 	}
 }
