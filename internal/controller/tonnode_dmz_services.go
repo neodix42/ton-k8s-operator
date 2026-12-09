@@ -21,6 +21,7 @@ const (
 	dmzEndpointLabel         = "ton-k8s-operator.neodix42.io/dmz-endpoint"
 	dmzGatewayLabel          = "ton-k8s-operator.neodix42.io/dmz-gateway"
 	dmzGatewayEndpointLabel  = "ton-k8s-operator.neodix42.io/dmz-gateway-endpoint"
+	dmzLabelValue            = "true"
 	dmzGatewayNodeAnnotation = "ton-k8s-operator.neodix42.io/dmz-gateway-node"
 	dmzServiceUIDAnnotation  = "ton-k8s-operator.neodix42.io/dmz-service-uid"
 	dmzServicePoolKey        = "svccontroller.k3s.cattle.io/lbpool"
@@ -65,7 +66,7 @@ func (r *TonNodeReconciler) reconcileDMZServices(ctx context.Context, tonNode *t
 	}
 
 	var services corev1.ServiceList
-	if err := r.List(ctx, &services, client.InNamespace(tonNode.Namespace), client.MatchingLabels{dmzEndpointLabel: "true"}); err != nil {
+	if err := r.List(ctx, &services, client.InNamespace(tonNode.Namespace), client.MatchingLabels{dmzEndpointLabel: dmzLabelValue}); err != nil {
 		return err
 	}
 	for i := range services.Items {
@@ -79,7 +80,7 @@ func (r *TonNodeReconciler) reconcileDMZServices(ctx context.Context, tonNode *t
 	}
 
 	var deployments appsv1.DeploymentList
-	if err := r.List(ctx, &deployments, client.InNamespace(tonNode.Namespace), client.MatchingLabels{dmzGatewayLabel: "true"}); err != nil {
+	if err := r.List(ctx, &deployments, client.InNamespace(tonNode.Namespace), client.MatchingLabels{dmzGatewayLabel: dmzLabelValue}); err != nil {
 		return err
 	}
 	for i := range deployments.Items {
@@ -109,7 +110,7 @@ func (r *TonNodeReconciler) checkDMZPortClaims(ctx context.Context, tonNode *ton
 	}
 	if gateway != "" {
 		var deployments appsv1.DeploymentList
-		if err := reader.List(ctx, &deployments, client.MatchingLabels{dmzGatewayLabel: "true"}); err != nil {
+		if err := reader.List(ctx, &deployments, client.MatchingLabels{dmzGatewayLabel: dmzLabelValue}); err != nil {
 			return err
 		}
 		for _, deployment := range deployments.Items {
@@ -155,7 +156,7 @@ func (r *TonNodeReconciler) reconcileDMZService(ctx context.Context, tonNode *to
 		service.Spec.Selector = labelsForTonNode(tonNode)
 		service.Spec.Selector[appsv1.StatefulSetPodNameLabel] = fmt.Sprintf("%s-%d", tonNode.Name, ordinal)
 		service.Labels = labelsForTonNode(tonNode)
-		service.Labels[dmzEndpointLabel] = "true"
+		service.Labels[dmzEndpointLabel] = dmzLabelValue
 		if managedGateway {
 			service.Spec.Type = corev1.ServiceTypeClusterIP
 			service.Spec.ExternalTrafficPolicy = ""
@@ -188,7 +189,7 @@ func (r *TonNodeReconciler) reconcileDMZGateway(ctx context.Context, tonNode *to
 		}
 		labels := labelsForTonNode(tonNode)
 		labels["app.kubernetes.io/name"] = "ton-dmz-gateway"
-		labels[dmzGatewayLabel] = "true"
+		labels[dmzGatewayLabel] = dmzLabelValue
 		labels[dmzGatewayEndpointLabel] = service.Name
 		deployment.Labels = labels
 		if deployment.Annotations == nil {

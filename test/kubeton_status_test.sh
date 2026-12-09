@@ -81,7 +81,13 @@ case "$script" in
     printf 'validator-engine [Commit: abcdef123456, Date: 2026-10-20 10:00:00 UTC]\n'
     ;;
   *'mytonctrl --cmd status'*)
-    if [[ "$pod" == ton-0 ]]; then
+    if [[ "$STATUS_CASE" == initial-sync ]]; then
+      if [[ "$pod" == ton-0 ]]; then
+        printf '\033[32mLocal validator initial sync status: Syncing blocks, masterchain is 123161 sec behind, shardchain is 62 blocks behind\033[0m\r\n'
+      else
+        printf 'Local validator initial sync status: Syncing blocks, shardchain is 62 blocks behind\n'
+      fi
+    elif [[ "$pod" == ton-0 ]]; then
       printf 'Local validator out of sync: 99 s\nMasterchain out of sync: 9 s\n'
     else
       printf 'Local validator initial sync status: last known block was 17 s ago\n'
@@ -167,6 +173,9 @@ assert_table parallel $'worker-a\tton-0\tv1.2.3\tctrl-old\t2026-10-20 10:00:00 U
 [[ "$(cat "$test_dir/parallel/completed")" == $'ton-1\nton-0' ]] \
   || fail 'test must complete pods in reverse order to check stable display order'
 
+run_case initial-sync
+assert_table initial-sync $'worker-a\tton-0\tv1.2.3\tctrl-old\t2026-10-20 10:00:00 UTC\twallet-ton-0\tadnl-ton-0\t123161\t1.00 GB\t2.00 GB\nworker-b\tton-1\tsha256:abc123\tlatest\t2026-10-20 10:00:00 UTC\twallet-ton-1\tadnl-ton-1\tN/A\t1.00 GB\t2.00 GB'
+
 run_case failed-probes
 assert_table failed-probes $'N/A\tton-unassigned\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A'
 
@@ -184,4 +193,4 @@ if ! PATH="$test_dir/bin:$PATH" STATUS_CASE=failed-workers \
 fi
 assert_table failed-workers $'worker-a\tton-0\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\nworker-b\tton-1\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A'
 
-echo 'kubeton status checks: PASS (8 cases)'
+echo 'kubeton status checks: PASS (9 cases)'

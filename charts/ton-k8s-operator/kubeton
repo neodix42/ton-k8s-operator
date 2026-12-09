@@ -18835,11 +18835,19 @@ sync_value() {
   output="${output//$'\r'/}"
   output="$(printf '%s' "$output" | sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g')"
   sync="$(printf '%s\n' "$output" | awk -F': *' '
+    /^[[:space:]]*Local validator initial sync status:/ {
+      if (match($2, /masterchain is[[:space:]]+[0-9]+([.][0-9]+)?[[:space:]]+sec[[:space:]]+behind([[:space:],]|$)/)) {
+        initial_master = substr($2, RSTART, RLENGTH)
+        sub(/^masterchain is[[:space:]]+/, "", initial_master)
+        sub(/[[:space:]].*$/, "", initial_master)
+      }
+    }
     /^[[:space:]]*Masterchain out of sync:/ {master=$2}
     /^[[:space:]]*Local validator out of sync:/ {local=$2}
     /^[[:space:]]*Shardchain out of sync:/ {shard=$2}
     END {
-      if (master != "") print master
+      if (initial_master != "") print initial_master
+      else if (master != "") print master
       else if (local != "") print local
       else if (shard != "") print shard
     }
