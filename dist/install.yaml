@@ -953,8 +953,8 @@ spec:
         - /manager
         env:
         - name: KUBETON_GATEWAY_IMAGE
-          value: ghcr.io/neodix42/ton-k8s-operator:0.5.23
-        image: ghcr.io/neodix42/ton-k8s-operator:0.5.23
+          value: ghcr.io/neodix42/ton-k8s-operator:0.5.24
+        image: ghcr.io/neodix42/ton-k8s-operator:0.5.24
         livenessProbe:
           httpGet:
             path: /healthz
