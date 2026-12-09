@@ -1276,6 +1276,12 @@ run_with_launch_session() {
   local transcript_runtime_dir="" stdout_fifo stderr_fifo
   local command_pid="" stdout_tee_pid stderr_tee_pid stdout_tee_rc=0 stderr_tee_rc=0
   local caller_had_errexit=0 command_was_started=0
+  local KUBETON_PROMPT_LONGHORN_MULTIPATHD=false
+
+  # Capture the caller's TTY before launch logging backgrounds the command.
+  if [[ "$command_name" == start && -t 0 ]]; then
+    KUBETON_PROMPT_LONGHORN_MULTIPATHD=true
+  fi
 
   [[ $- == *e* ]] && caller_had_errexit=1
 
@@ -9822,6 +9828,13 @@ list_longhorn_multipathd_conditions() {
 # verification scoped to this invocation and to the exact nodes we repaired.
 declare -A KUBETON_LONGHORN_MULTIPATHD_VERIFIED=()
 
+confirm_longhorn_multipathd_repair() (
+  local answer
+  printf 'Stop and mask multipathd on the affected workers (%s) and continue if the host checks pass? [y/N]: ' "$*" >&3 || return 1
+  IFS= read -r answer <&3 || return 1
+  case "${answer,,}" in y|yes) return 0 ;; *) return 1 ;; esac
+) 2>/dev/null 3<>/dev/tty
+
 print_longhorn_multipathd_recovery() {
   echo "On each affected worker where multipath is unused, run this host command:" >&2
   {
@@ -10030,7 +10043,11 @@ verify_longhorn_multipathd_safe() {
     echo "Error: a Longhorn multipathd condition has a different cause. Check the reported reason before changing worker services." >&2
     return 1
   fi
-  if ! is_true "$KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD"; then
+  if ! is_true "$KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD" && {
+    (( selected_count == 0 )) ||
+    ! is_true "${KUBETON_PROMPT_LONGHORN_MULTIPATHD:-false}" ||
+    ! confirm_longhorn_multipathd_repair "${repair_nodes[@]}"
+  }; then
     echo "If none of these workers needs multipath, enable the automatic workaround with:" >&2
     echo "  KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true ./kubeton start" >&2
     print_longhorn_multipathd_recovery

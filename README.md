@@ -419,8 +419,11 @@ administrator-managed host packages, mount propagation and disk preparation.
 
 #### Longhorn reports `MultipathdIsRunning`
 
-On systemd workers that do not use multipath storage, opt into the automatic
-workaround from the machine where you run kubeton.
+When an interactive `./kubeton start` detects `MultipathdIsRunning` on selected
+Longhorn storage workers, it asks whether to stop and mask `multipathd` on
+those workers. Answer yes only if those workers do not use multipath storage.
+Declining or pressing Enter prints the manual recovery instructions and stops
+the launch. For unattended startup, opt in explicitly with this command.
 
 ```bash
 KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true ./kubeton start

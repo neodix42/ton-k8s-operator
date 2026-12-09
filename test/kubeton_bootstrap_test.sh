@@ -161,14 +161,18 @@ done
 
 # Exercise the multipath gate on the bootstrap path. The Longhorn controller can
 # keep reporting its previous observation after the host confirms remediation.
-for multipath_case in default-off healthy repaired repair-failed unknown-reason scope-missing query-failed; do
+for multipath_case in default-off healthy repaired repair-failed interactive-approved interactive-declined unknown-reason scope-missing query-failed; do
   (
     source "$kubeton"
     require_bin() { :; }
     LONGHORN_NODE_SELECTOR="storage=ton"
     KUBETON_FAIL_ON_LONGHORN_MULTIPATHD=true
     KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=true
+    KUBETON_PROMPT_LONGHORN_MULTIPATHD=true
     if [[ "$multipath_case" == default-off ]]; then
+      KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=false
+      KUBETON_PROMPT_LONGHORN_MULTIPATHD=false
+    elif [[ "$multipath_case" == interactive-* ]]; then
       KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=false
     fi
     if [[ "$multipath_case" == scope-missing ]]; then
@@ -180,7 +184,7 @@ for multipath_case in default-off healthy repaired repair-failed unknown-reason 
     kubectl() { fail "unexpected kubectl command: $*"; }
     list_schedulable_nodes_by_selector() {
       [[ "$*" == 'storage=ton' ]] || fail "wrong storage selector: $*"
-      printf 'worker-a\nworker-b\n'
+      printf 'worker-a\nworker-b\nworker-c\n'
     }
     report_multipath() { printf '%s\037%s\037%s\037%s\n' "$1" "$2" "$3" "$4"; }
     list_longhorn_multipathd_conditions() {
@@ -190,6 +194,9 @@ for multipath_case in default-off healthy repaired repair-failed unknown-reason 
       fi
       report_multipath off-scope False MultipathdIsRunning 'Unrelated storage worker'
       report_multipath worker-b True '' 'Multipath is inactive'
+      if [[ "$multipath_case" == interactive-* ]]; then
+        report_multipath worker-c False MultipathdIsRunning 'Multipath is active'
+      fi
       if [[ "$multipath_case" == healthy ]]; then
         report_multipath worker-a True '' 'Multipath is inactive'
       elif [[ "$multipath_case" == unknown-reason ]]; then
@@ -197,6 +204,10 @@ for multipath_case in default-off healthy repaired repair-failed unknown-reason 
       else
         report_multipath worker-a False MultipathdIsRunning 'Multipath is active'
       fi
+    }
+    confirm_longhorn_multipathd_repair() {
+      printf 'prompt %s\n' "$*" >>"$events"
+      [[ "$multipath_case" == interactive-approved ]]
     }
     repair_longhorn_multipathd_on_node() {
       printf 'repair %s\n' "$1" >>"$events"
@@ -215,7 +226,7 @@ for multipath_case in default-off healthy repaired repair-failed unknown-reason 
     configure_vault_for_ton() { [[ "$1" == test-root-token ]]; }
 
     case "$multipath_case" in
-      healthy|repaired)
+      healthy|repaired|interactive-approved)
         ensure_baremetal_stack >"$output" 2>&1 || { cat "$output" >&2; fail "$multipath_case bootstrap failed"; }
         assert_contains vault "$events"
         ;;
@@ -238,14 +249,105 @@ for multipath_case in default-off healthy repaired repair-failed unknown-reason 
         assert_contains "sudo /bin/sh <<'KUBETON_MULTIPATHD_FIX'" "$output"
         assert_contains 'rerun ./kubeton start' "$output"
         ;;
+      interactive-approved)
+        [[ "$(grep -Fc 'prompt ' "$events")" == 1 ]] || fail 'expected exactly one host repair prompt'
+        assert_contains 'prompt worker-c worker-a' "$events"
+        [[ "$(grep -Fxc 'repair worker-a' "$events")" == 1 ]] || fail 'worker-a was not repaired exactly once'
+        [[ "$(grep -Fxc 'repair worker-c' "$events")" == 1 ]] || fail 'worker-c was not repaired exactly once'
+        ;;
+      interactive-declined)
+        assert_contains 'prompt worker-c worker-a' "$events"
+        assert_absent repair "$events"
+        assert_contains "sudo /bin/sh <<'KUBETON_MULTIPATHD_FIX'" "$output"
+        assert_contains 'rerun ./kubeton start' "$output"
+        ;;
       *)
         assert_absent repair "$events"
         ;;
     esac
+    if [[ "$multipath_case" != interactive-* ]]; then
+      assert_absent prompt "$events"
+    fi
     assert_absent 'repair off-scope' "$events"
     assert_absent 'repair worker-b' "$events"
   )
 done
+
+# The launch wrapper backgrounds the bootstrap command with redirected streams.
+# Verify the prompt still reaches the controlling terminal and only runs with
+# terminal input, using mocked workers and no Kubernetes requests.
+cat >"$test_dir/multipath-launch.sh" <<'MOCK'
+source "$1"
+KUBETON_LAUNCH_LOGS_ENABLED=true
+KUBETON_LAUNCH_LOG_ROOT="$2"
+KUBETON_FAIL_ON_LONGHORN_MULTIPATHD=true
+KUBETON_AUTO_FIX_LONGHORN_MULTIPATHD=false
+LONGHORN_NODE_SELECTOR='storage=ton'
+kubectl() { return 1; }
+resolve_tonnode_namespace_from_values() { printf test-ton; }
+resolve_tonnode_name_from_values() { printf test-tonnode; }
+resolve_ton_replicas_from_values_file() { printf 2; }
+launch_session_start_watchers() { :; }
+launch_session_stop_watchers() { :; }
+launch_session_snapshot() { :; }
+list_schedulable_nodes_by_selector() { printf 'worker-a\nworker-b\n'; }
+list_longhorn_multipathd_conditions() {
+  printf '%s\037False\037MultipathdIsRunning\037Multipath is active\n' worker-a worker-b
+}
+repair_longhorn_multipathd_on_node() { echo "mock repair $1"; }
+if [[ "$3" == pipe ]]; then
+  run_with_launch_session start verify_longhorn_multipathd_safe <<<yes
+else
+  run_with_launch_session start verify_longhorn_multipathd_safe
+fi
+MOCK
+python3 - "$kubeton" "$test_dir" <<'PY'
+import errno
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+kubeton, test_dir = sys.argv[1:]
+for mode, answer in (("approve", b"yes\n"), ("default-no", b"\n"), ("pipe", b"\n")):
+    pid, terminal = pty.fork()
+    if not pid:
+        os.execlp("bash", "bash", f"{test_dir}/multipath-launch.sh", kubeton, f"{test_dir}/{mode}", mode)
+    output = b""
+    prompt_seen = False
+    deadline = time.monotonic() + 10
+    try:
+        while select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                data = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            if not data:
+                break
+            output += data
+            if not prompt_seen and b"[y/N]" in output:
+                prompt_seen = True
+                os.write(terminal, answer)
+        else:
+            os.killpg(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            raise AssertionError(f"{mode} timed out: {output!r}")
+        _, status = os.waitpid(pid, 0)
+    finally:
+        os.close(terminal)
+
+    assert prompt_seen == (mode != "pipe"), (mode, output)
+    assert os.waitstatus_to_exitcode(status) == (0 if mode == "approve" else 1), (mode, output)
+    if mode == "approve":
+        assert output.count(b"mock repair worker-a") == output.count(b"mock repair worker-b") == 1, output
+    else:
+        assert b"mock repair" not in output, (mode, output)
+        assert b"sudo /bin/sh" in output, (mode, output)
+PY
 
 # Run the actual host script against an isolated device inventory and mock
 # systemd. Each failure case must leave the real worker OS untouched.
