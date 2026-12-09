@@ -2400,6 +2400,19 @@ node_check_print_kubernetes_access_hint() {
   echo "For local k3s access, run './kubeton setup-kubeconfig --k3s' once, then retry without sudo." >&2
 }
 
+print_ton_storage_class_recovery_hint() {
+  local storage_class="$1"
+  echo "'kubeton install' does not create this data StorageClass. List available classes with 'kubectl get storageclass'." >&2
+  if [[ "$storage_class" == local-path ]]; then
+    echo "On K3s, check the bundled local-storage add-on with 'kubectl -n kube-system describe addon local-storage'." >&2
+    echo "If local-storage was disabled, re-enable it on the K3s servers if local-path is the intended backend." >&2
+    echo "On other Kubernetes distributions, install Rancher's Local Path Provisioner if you intend to use local-path." >&2
+  fi
+  echo "For new claims, provision the intended class or set tonNode.storage.storageClassName in ${TON_VALUES_FILE} to an available class." >&2
+  echo "To check a different class, run 'TON_STORAGE_CLASS_NAME=<existing-class> ./kubeton check' with its actual name." >&2
+  echo "For existing PVCs using the missing class, restore that class and its provisioner. Changing values does not migrate existing PVCs." >&2
+}
+
 # Match the operator's selection order when the configured data StorageClass is
 # omitted: preferred local classes, Longhorn, sorted defaults, sorted fallback.
 node_check_autodetect_storage_class() {
@@ -2509,6 +2522,7 @@ node_check_set_storage_disk_requirements() {
         planned="planned by bootstrap; "
       else
         echo "Error: TON data StorageClass '${storage_class}' is missing or its provisioner cannot be read; cannot determine node disk requirements." >&2
+        print_ton_storage_class_recovery_hint "$storage_class"
         return 1
       fi
     fi

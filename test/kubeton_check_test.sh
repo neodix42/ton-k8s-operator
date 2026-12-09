@@ -184,7 +184,10 @@ if [[ "${1:-}" == get && "${2:-}" == storageclass ]]; then
   esac
   case "${3:-}" in
     local-path)
-      [[ "$mode" == gke-values ]] || printf '%s' rancher.io/local-path
+      case "$mode" in
+        gke-values|storage-missing-local-path) ;;
+        *) printf '%s' rancher.io/local-path ;;
+      esac
       ;;
     premium-rwo) printf '%s' pd.csi.storage.gke.io ;;
     longhorn)
@@ -381,6 +384,7 @@ for entrypoint in check bootstrap-baremetal; do
     assert_contains "cannot query TON data StorageClass 'local-path'" "$output"
     assert_contains 'KUBECONFIG' "$output"
     assert_not_contains "StorageClass 'local-path' is missing" "$output"
+    assert_not_contains 're-enable it on the K3s servers' "$output"
     assert_not_contains 'Compatible target nodes:' "$output"
   done
 done
@@ -490,6 +494,16 @@ for invalid_class in missing unreadable empty-provisioner; do
 done
 assert_contains "StorageClass 'missing' is missing" "$test_dir/missing.out"
 assert_not_contains 'KUBECONFIG' "$test_dir/missing.out"
+assert_contains "'kubeton install' does not create this data StorageClass" "$test_dir/missing.out"
+assert_contains 'TON_STORAGE_CLASS_NAME=<existing-class> ./kubeton check' "$test_dir/missing.out"
+if PATH="$fake_bin:$PATH" TON_STORAGE_CLASS_NAME=local-path KUBETON_TEST_MODE=storage-missing-local-path \
+  "$kubeton" check >"$test_dir/missing-local-path.out" 2>&1; then
+  echo 'expected missing local-path StorageClass to fail' >&2
+  exit 1
+fi
+assert_contains "StorageClass 'local-path' is missing" "$test_dir/missing-local-path.out"
+assert_contains 'kubectl -n kube-system describe addon local-storage' "$test_dir/missing-local-path.out"
+assert_contains 'Changing values does not migrate existing PVCs' "$test_dir/missing-local-path.out"
 # Fresh bootstrap is the sole exception for an absent, known Longhorn class;
 # an API/authorization failure remains fatal even with bootstrap forced.
 PATH="$fake_bin:$PATH" TON_STORAGE_CLASS_NAME=longhorn FORCE_BAREMETAL_BOOTSTRAP=true KUBETON_TEST_MODE=storage-planned-longhorn \
