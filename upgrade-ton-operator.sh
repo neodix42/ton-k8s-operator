@@ -81,6 +81,18 @@ OP_VALUES_TAG_LINE="$(find_operator_tag_line "$OP_VALUES_FILE")" || exit 1
 require_match '^ARG VERSION=' "$DOCKERFILE"
 require_match '^[[:space:]]*newTag:' "$KUSTOMIZATION"
 require_match 'image: ghcr\.io/neodix42/ton-k8s-operator:[^[:space:]]+' "$INSTALL_YAML"
+GATEWAY_IMAGE_LINE="$(awk '
+  previous ~ /^[[:space:]]+- name: KUBETON_GATEWAY_IMAGE$/ &&
+    /^[[:space:]]+value: ghcr\.io\/neodix42\/ton-k8s-operator:[^[:space:]]+/ { count++; line = NR }
+  { previous = $0 }
+  END {
+    if (count != 1) {
+      printf "Error: expected exactly one KUBETON_GATEWAY_IMAGE value in %s\n", FILENAME > "/dev/stderr"
+      exit 1
+    }
+    print line
+  }
+' "$INSTALL_YAML")" || exit 1
 require_match '^CHART_VERSION=' "$INSTALL_SH"
 for pattern in "$README_INSTALL_PATTERN" "$README_DIR_PATTERN" "$README_UPGRADE_PATTERN" "$README_COMMIT_PATTERN"; do
   require_match "$pattern" "$README"
@@ -97,6 +109,7 @@ sed -E -i "${OP_VALUES_TAG_LINE}s|^  tag:.*$|  tag: ${TARGET_VERSION}|" "$OP_VAL
 sed -E -i "s|^ARG VERSION=.*$|ARG VERSION=${TARGET_VERSION}|" "$DOCKERFILE"
 sed -E -i "s|^([[:space:]]*newTag:).*$|\\1 ${TARGET_VERSION}|" "$KUSTOMIZATION"
 sed -E -i "s|(image: ghcr\\.io/neodix42/ton-k8s-operator:)[^[:space:]]+|\\1${TARGET_VERSION}|g" "$INSTALL_YAML"
+sed -E -i "${GATEWAY_IMAGE_LINE}s|(value: ghcr\\.io/neodix42/ton-k8s-operator:)[^[:space:]]+|\\1${TARGET_VERSION}|" "$INSTALL_YAML"
 
 # Installer URLs, extracted directories and release examples use the chart
 # version. Match each reference independently to repair already mixed versions.
@@ -115,6 +128,7 @@ grep -Fxq "  tag: ${TARGET_VERSION}" "$OP_VALUES_FILE"
 grep -Fxq "ARG VERSION=${TARGET_VERSION}" "$DOCKERFILE"
 grep -Fq "newTag: ${TARGET_VERSION}" "$KUSTOMIZATION"
 grep -Fq "image: ghcr.io/neodix42/ton-k8s-operator:${TARGET_VERSION}" "$INSTALL_YAML"
+grep -Fq "value: ghcr.io/neodix42/ton-k8s-operator:${TARGET_VERSION}" "$INSTALL_YAML"
 grep -Fq "releases/download/${TARGET_VERSION}/install.sh" "$README"
 grep -Fq "ton-k8s-operator-${TARGET_VERSION}" "$README"
 TARGET_VERSION_PATTERN="${TARGET_VERSION//./[.]}"

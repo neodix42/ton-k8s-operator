@@ -22,6 +22,9 @@ func TestReconcileDMZServices(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := tonv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +43,12 @@ func TestReconcileDMZServices(t *testing.T) {
 	foreignService := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
 		Name: "different-dmz-0", Namespace: node.Namespace, Labels: map[string]string{dmzEndpointLabel: "true"},
 	}}
-	r := &TonNodeReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignService).Build(), Scheme: scheme}
+	gatewayNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "edge"}}
+	r := &TonNodeReconciler{
+		Client:          fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreignService, gatewayNode).Build(),
+		Scheme:          scheme,
+		DMZGatewayImage: "localhost/operator:test",
+	}
 	reconcile := func() {
 		t.Helper()
 		if err := r.reconcileDMZServices(ctx, node); err != nil {
@@ -96,6 +104,63 @@ func TestReconcileDMZServices(t *testing.T) {
 		}
 	}
 
+	node.Annotations[dmzGatewayNodeAnnotation] = gatewayNode.Name
+	otherGateway := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "other-gateway", Namespace: "different",
+			Labels:      map[string]string{dmzGatewayLabel: "true"},
+			Annotations: map[string]string{dmzGatewayNodeAnnotation: gatewayNode.Name},
+		},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Ports: []corev1.ContainerPort{{HostPort: defaultQuicPort + 1, Protocol: corev1.ProtocolUDP}},
+		}}}}},
+	}
+	if err := r.Create(ctx, otherGateway); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileDMZServices(ctx, node); err == nil || !strings.Contains(err.Error(), "different/other-gateway") {
+		t.Fatalf("expected a port conflict on the selected gateway, got %v", err)
+	}
+	otherGateway.Annotations[dmzGatewayNodeAnnotation] = "different-edge"
+	if err := r.Update(ctx, otherGateway); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	service, err = getService(service.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.Spec.Type != corev1.ServiceTypeClusterIP || service.Labels[dmzServicePoolKey] != "" ||
+		service.Spec.AllocateLoadBalancerNodePorts != nil || service.Spec.ExternalTrafficPolicy != "" {
+		t.Fatalf("managed gateway left an external Service: %+v", service.Spec)
+	}
+	deployment := &appsv1.Deployment{}
+	deploymentKey := client.ObjectKey{Namespace: node.Namespace, Name: service.Name}
+	if err := r.Get(ctx, deploymentKey, deployment); err != nil {
+		t.Fatal(err)
+	}
+	if !metav1.IsControlledBy(deployment, node) || deployment.Annotations[dmzGatewayNodeAnnotation] != gatewayNode.Name ||
+		deployment.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || deployment.Labels[dmzGatewayLabel] != "true" ||
+		deployment.Spec.Template.Labels["app.kubernetes.io/name"] != "ton-dmz-gateway" {
+		t.Fatalf("unexpected gateway deployment: %+v", deployment)
+	}
+	pod := deployment.Spec.Template.Spec
+	nodeFields := pod.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields
+	if pod.NodeName != "" || len(nodeFields) != 1 || nodeFields[0].Key != "metadata.name" || nodeFields[0].Values[0] != gatewayNode.Name ||
+		ptr.Deref(pod.AutomountServiceAccountToken, true) {
+		t.Fatalf("unexpected gateway node placement or credentials: %+v", pod)
+	}
+	container := pod.Containers[0]
+	if container.Image != r.DMZGatewayImage || strings.Join(container.Args, " ") != "dmz-udp-forward --health-listen :8081 --forward 30002=tonnode-dmz-1:30002 --forward 31002=tonnode-dmz-1:31002" ||
+		!ptr.Deref(container.SecurityContext.RunAsNonRoot, false) || container.ReadinessProbe.HTTPGet.Path != "/readyz" {
+		t.Fatalf("unexpected relay invocation or sandbox: %+v", container)
+	}
+	for _, port := range container.Ports {
+		if port.Protocol != corev1.ProtocolUDP || port.HostPort != port.ContainerPort {
+			t.Fatalf("unexpected relay port: %+v", port)
+		}
+	}
+
 	node.Annotations[kubetonPauseReplicasAnnotationKey] = "2"
 	reconcile()
 	if _, err := getService(service.Name); err != nil {
@@ -105,6 +170,9 @@ func TestReconcileDMZServices(t *testing.T) {
 	reconcile()
 	if _, err := getService(service.Name); !apierrors.IsNotFound(err) {
 		t.Fatalf("scale-down retained an obsolete DMZ endpoint: %v", err)
+	}
+	if err := r.Get(ctx, deploymentKey, deployment); !apierrors.IsNotFound(err) {
+		t.Fatalf("scale-down retained an obsolete DMZ gateway: %v", err)
 	}
 	delete(node.Annotations, dmzPortsAnnotation)
 	delete(node.Annotations, dmzPublicIPAnnotation)

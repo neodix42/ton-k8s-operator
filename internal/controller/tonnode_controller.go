@@ -117,14 +117,15 @@ var (
 // TonNodeReconciler reconciles a TonNode object
 type TonNodeReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
-	apiReader client.Reader
+	Scheme          *runtime.Scheme
+	DMZGatewayImage string
+	apiReader       client.Reader
 }
 
 // +kubebuilder:rbac:groups=ton.ton.org,resources=tonnodes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=ton.ton.org,resources=tonnodes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=ton.ton.org,resources=tonnodes/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
@@ -234,6 +235,7 @@ func (r *TonNodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&tonv1alpha1.TonNode{}).
 		Owns(&appsv1.StatefulSet{}).
+		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Named("tonnode").
 		Complete(r)

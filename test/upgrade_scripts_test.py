@@ -99,6 +99,7 @@ cd ton-k8s-operator-0.3.4-rc.1
                     r"image: ghcr\.io/neodix42/ton-k8s-operator:([^\s]+)", self.read("dist/install.yaml"))
                 self.assertTrue(operator_images)
                 self.assertEqual(set(operator_images), {version})
+                self.assertIn(f"value: ghcr.io/neodix42/ton-k8s-operator:{version}\n", self.read("dist/install.yaml"))
                 self.assertIn(f'CHART_VERSION="{version}"\n', self.read("install.sh"))
                 result_readme = self.read("README.md")
                 urls = re.findall(r"releases/download/([^/]+)/install\.sh", result_readme)

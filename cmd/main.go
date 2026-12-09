@@ -17,10 +17,14 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -39,6 +43,7 @@ import (
 
 	tonv1alpha1 "github.com/neodix/ton-k8s-operator/api/v1alpha1"
 	"github.com/neodix/ton-k8s-operator/internal/controller"
+	"github.com/neodix/ton-k8s-operator/internal/dmzproxy"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -56,6 +61,18 @@ func init() {
 
 // nolint:gocyclo
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "dmz-udp-forward" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := dmzproxy.Run(ctx, os.Args[2:])
+		interrupted := ctx.Err() != nil
+		stop()
+		if err != nil && err != flag.ErrHelp && !interrupted {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
@@ -203,8 +220,9 @@ func main() {
 	}
 
 	if err = (&controller.TonNodeReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		DMZGatewayImage: os.Getenv("KUBETON_GATEWAY_IMAGE"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "TonNode")
 		os.Exit(1)

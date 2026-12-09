@@ -24599,8 +24599,8 @@ EOF_POLICY
 
 run_setup_dmz() {
   local public_ip="${1:-}" gateway_node="" gateway_ip="" egress_node=""
-  local ns name version_json nodes_json fleet_json selection node_ip ports replicas adnl quic ordinal services
-  local pool_label='lbpool.svccontroller.k3s.cattle.io/kubeton-dmz'
+  local ns name nodes_json fleet_json selection node_ip ports replicas adnl quic ordinal gateway_names
+  local -a gateway_deployments
   local annotation='ton-k8s-operator.neodix42.io'
   local usage='Usage: kubeton setup-dmz PUBLIC_IP [--gateway-node NODE] [--gateway-ip PRIVATE_IP] [--egress-node NODE]'
   if [[ "$public_ip" == --help || "$public_ip" == -h ]]; then
@@ -24649,26 +24649,11 @@ PY
 
   ns="$(resolve_tonnode_namespace_from_values)"
   name="$(resolve_tonnode_name_from_values)"
-  version_json="$(kubectl version -o json)" || return 1
-  if ! python3 -c '
-import json, re, sys
-version = json.load(sys.stdin).get("serverVersion", {}).get("gitVersion", "")
-match = re.fullmatch(r"v1\.(\d+)\.(\d+)\+k3s\d+", version)
-minimum = {34: 12, 35: 9, 36: 5, 37: 1}
-if not match:
-    sys.exit("Error: setup-dmz requires K3s with ServiceLB node pool support.")
-minor, patch = map(int, match.groups())
-if minor < 34 or patch < minimum.get(minor, 0):
-    sys.exit("Error: this K3s version is too old for isolated ServiceLB node pools.")
-' <<<"$version_json"; then
-    return 1
-  fi
-
   nodes_json="$(kubectl get nodes -o json)" || return 1
   selection="$(python3 -c '
 import ipaddress, json, sys
 
-requested, local_name, pool = sys.argv[1:]
+requested, local_name = sys.argv[1:]
 nodes = json.load(sys.stdin)["items"]
 control_planes = [node for node in nodes if any(
     label in node["metadata"].get("labels", {}) for label in (
@@ -24686,15 +24671,6 @@ if len(candidates) != 1:
 
 node = candidates[0]
 name = node["metadata"]["name"]
-labels = node["metadata"].get("labels", {})
-allow = "svccontroller.k3s.cattle.io/enablelb"
-if any(allow in member["metadata"].get("labels", {}) for member in nodes) and labels.get(allow) != "true":
-    sys.exit("Error: the gateway node is outside the cluster ServiceLB allowlist.")
-if any(member["metadata"]["name"] != name and (
-    member["metadata"].get("labels", {}).get(pool) == "true" or
-    member["metadata"].get("labels", {}).get("svccontroller.k3s.cattle.io/lbpool") == "kubeton-dmz"
-) for member in nodes):
-    sys.exit("Error: the kubeton-dmz pool already selects another node.")
 if node.get("spec", {}).get("unschedulable") or not any(
     cond["type"] == "Ready" and cond["status"] == "True" for cond in node.get("status", {}).get("conditions", [])
 ):
@@ -24708,12 +24684,12 @@ for addr in node["status"].get("addresses", []):
             continue
 else:
     sys.exit("Error: the selected ingress node has no internal IPv4 address.")
-' "$gateway_node" "$(hostname -s)" "$pool_label" <<<"$nodes_json")" || return 1
+' "$gateway_node" "$(hostname -s)" <<<"$nodes_json")" || return 1
   read -r gateway_node node_ip <<<"$selection"
 
   fleet_json="$(kubectl -n "$ns" get tonnodes.ton.ton.org "$name" -o json)" || return 1
   ports="$(python3 -c '
-import json, sys
+import hashlib, json, sys
 
 fleet = json.load(sys.stdin)
 spec = fleet["spec"]
@@ -24729,21 +24705,29 @@ if network.get("publicIP") not in (None, "", sys.argv[1]):
     sys.exit("Error: spec.network.publicIP conflicts with the requested public address.")
 if any(item.get("name") in {"PUBLIC_IP", "VALIDATOR_PORT", "QUIC_PORT", "KUBETON_DMZ_POD_NAME"} for item in spec.get("env", [])):
     sys.exit("Error: remove explicit PUBLIC_IP, VALIDATOR_PORT and QUIC_PORT environment overrides first.")
-print(replicas, adnl, quic)
+names = []
+fleet_name = fleet["metadata"]["name"]
+for ordinal in range(replicas):
+    name = f"{fleet_name}-dmz-{ordinal}"
+    if len(name) > 63:
+        name = name[:54].rstrip("-") + "-" + hashlib.sha256(name.encode()).hexdigest()[:8]
+    names.append(f"deployment/{name}")
+print(replicas, adnl, quic, *names)
 ' "$public_ip" <<<"$fleet_json")" || return 1
-  read -r replicas adnl quic <<<"$ports"
+  read -r replicas adnl quic gateway_names <<<"$ports"
+  read -ra gateway_deployments <<<"$gateway_names"
 
-  kubectl label node "$gateway_node" "$pool_label=true" --dry-run=server >/dev/null || return 1
   kubectl -n "$ns" annotate "tonnodes.ton.ton.org/$name" \
     "$annotation/dmz-public-ip=$public_ip" "$annotation/dmz-ports=contiguous" \
+    "$annotation/dmz-gateway-node=$gateway_node" \
     --overwrite --dry-run=server >/dev/null || return 1
   if [[ -n "$egress_node" ]]; then
     run_setup_dmz_egress "$ns" "$name" "$egress_node" --dry-run=server || return 1
     run_setup_dmz_egress "$ns" "$name" "$egress_node" || return 1
   fi
-  kubectl label node "$gateway_node" "$pool_label=true" || return 1
   kubectl -n "$ns" annotate "tonnodes.ton.ton.org/$name" \
-    "$annotation/dmz-public-ip=$public_ip" "$annotation/dmz-ports=contiguous" --overwrite || return 1
+    "$annotation/dmz-public-ip=$public_ip" "$annotation/dmz-ports=contiguous" \
+    "$annotation/dmz-gateway-node=$gateway_node" --overwrite || return 1
 
   printf 'Ingress node: %s (%s)\n' "$gateway_node" "$node_ip"
   if [[ -n "$gateway_ip" ]]; then
@@ -24757,6 +24741,24 @@ print(replicas, adnl, quic)
       "$name" "$ordinal" "$public_ip" "$((adnl + ordinal))" "$public_ip" "$((quic + ordinal))"
   done
   local timeout="${KUBETON_DMZ_ROLLOUT_TIMEOUT:-15m}"
+  local gateway_list deadline=$((SECONDS + 90))
+  local -a gateways_created=()
+  echo 'Waiting for the operator to provision the UDP gateway deployments ...'
+  while true; do
+    gateway_list="$(kubectl -n "$ns" get "${gateway_deployments[@]}" --ignore-not-found -o name)" || return 1
+    if [[ -n "$gateway_list" ]]; then
+      mapfile -t gateways_created <<<"$gateway_list"
+      (( ${#gateways_created[@]} == replicas )) && break
+    fi
+    if (( SECONDS >= deadline )); then
+      echo 'Error: DMZ gateway deployments were not created. Check the TonNode status and confirm the updated operator is running.' >&2
+      return 1
+    fi
+    sleep 2
+  done
+  kubectl -n "$ns" wait \
+    --for="jsonpath={.metadata.annotations.ton-k8s-operator\.neodix42\.io/dmz-gateway-node}=$gateway_node" \
+    "${gateway_deployments[@]}" --timeout=90s || return 1
   kubectl -n "$ns" wait \
     --for="jsonpath={.spec.template.metadata.annotations.ton-k8s-operator\.neodix42\.io/dmz-public-ip}=$public_ip" \
     "statefulset/$name" --timeout=90s || {
@@ -24764,15 +24766,11 @@ print(replicas, adnl, quic)
     return 1
   }
   kubectl -n "$ns" rollout status "statefulset/$name" --timeout="$timeout" || return 1
-  services="$(kubectl -n "$ns" get services \
-    -l "$annotation/dmz-endpoint=true,app.kubernetes.io/instance=$name" -o json)" || return 1
-  if ! python3 -c 'import json, sys; sys.exit(len(json.load(sys.stdin)["items"]) != int(sys.argv[1]))' \
-    "$replicas" <<<"$services"; then
-    echo 'Error: the number of DMZ Services does not match the replica count.' >&2
-    return 1
-  fi
-  kubectl -n "$ns" wait --for='jsonpath={.status.loadBalancer.ingress[0].ip}' service \
-    -l "$annotation/dmz-endpoint=true,app.kubernetes.io/instance=$name" --timeout="$timeout"
+  local gateway
+  for gateway in "${gateway_deployments[@]}"; do
+    kubectl -n "$ns" rollout status "$gateway" --timeout="$timeout" || return 1
+  done
+  echo 'DMZ UDP gateways are ready. Verify the advertised endpoints from outside the cluster.'
 }
 
 main() {

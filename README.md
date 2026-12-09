@@ -2228,11 +2228,13 @@ advertised addresses and UDP forwarding from outside the DMZ. A Ready pod,
 downloaded dump, passing `kubeton check`, or successful UDP `nc` invocation
 alone does not prove peer connectivity or sustained synchronization.
 
-#### One public IPv4 for a K3s fleet
+#### One public IPv4 for a Kubernetes fleet
 
-Run `setup-dmz` against an existing TonNode using the updated operator and K3s
-ServiceLB. The command isolates the TON Services in a dedicated ServiceLB node
-pool. Run it on the control-plane node or select a node with `--gateway-node`.
+Run `setup-dmz` against an existing TonNode using the updated operator. It
+works on K3s or vanilla Kubernetes with UDP `hostPort` support. It deploys a
+UDP gateway on the control-plane node by default. Use `--gateway-node` to
+select a different node. It has its own forwarding pods and works with K3s
+ServiceLB disabled.
 
 ```bash
 ./kubeton setup-dmz PUBLIC_IPV4
@@ -2240,12 +2242,24 @@ pool. Run it on the control-plane node or select a node with `--gateway-node`.
 
 Replace `PUBLIC_IPV4` with the Internet-routable IPv4 TON peers will use. With
 the default ports, ordinal `0` advertises UDP `30001` and `31001`, ordinal `1`
-uses `30002` and `31002`, and so on. The operator reconciles a UDP Service per
-ordinal and preserves the same port assignments when scaling. The command
+uses `30002` and `31002`, and so on. The operator reconciles a ClusterIP
+Service and gateway Deployment per ordinal and preserves the same port
+assignments when scaling. The command
 prints the internal address of the selected ingress node and the port map for
 the perimeter administrator. Route the public IPv4 to that node or forward
 each listed UDP port to the same UDP port on the ingress node. Existing
 validators roll over to the new endpoints with their existing PVCs and keys.
+After upgrading from the ServiceLB-based implementation, rerun `setup-dmz`
+with the same public IP and gateway node to migrate the existing Services.
+Check the `*-dmz-*` gateway Deployments and Pods in the TonNode namespace.
+The `ClusterIP` Services should show `<none>` under `EXTERNAL-IP` because the
+gateway node's UDP host ports receive the forwarded traffic.
+
+The TON namespace must permit gateway pods to use UDP `hostPort`. When Cilium
+handles host ports, choose port bases outside its configured NodePort range.
+The relay gives each client a separate UDP flow. Validators see the relay pod
+IP as the source, so TON per-IP limits apply to traffic through the relay.
+[Cilium host ports](https://docs.cilium.io/en/stable/network/kubernetes/kubeproxy-free/#container-hostport-support)
 
 An upstream gateway can be a router outside Kubernetes on the same DMZ subnet.
 Use the public IPv4 as the positional argument and its private next-hop address
@@ -2264,8 +2278,7 @@ policy for public IPv4 egress through a Kubernetes node. The upstream network
 still needs to route or translate traffic through the advertised public IP.
 When retiring that fleet, remove its cluster-scoped Cilium policy with
 `kubectl delete ciliumegressgatewaypolicy kubeton-dmz.NAMESPACE.TONNODE`.
-[K3s load balancer pools](https://docs.k3s.io/networking/networking-services#creating-servicelb-node-pools)
-· [Cilium Egress Gateway](https://docs.cilium.io/en/stable/network/egress-gateway/egress-gateway/)
+[Cilium Egress Gateway](https://docs.cilium.io/en/stable/network/egress-gateway/egress-gateway/)
 
 Verify both UDP protocols at each public endpoint from outside the DMZ. If
 validators inside the DMZ use those same public endpoints, verify their path

@@ -712,6 +712,7 @@ rules:
 - apiGroups:
   - apps
   resources:
+  - deployments
   - statefulsets
   verbs:
   - create
@@ -950,6 +951,9 @@ spec:
         - --health-probe-bind-address=:8081
         command:
         - /manager
+        env:
+        - name: KUBETON_GATEWAY_IMAGE
+          value: ghcr.io/neodix42/ton-k8s-operator:0.5.23
         image: ghcr.io/neodix42/ton-k8s-operator:0.5.23
         livenessProbe:
           httpGet:
