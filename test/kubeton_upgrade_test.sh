@@ -243,6 +243,20 @@ assert_order template-ready rollout "$FAKE_STATE/events"
 assert_contains upgraded "$FAKE_STATE/output"
 assert_not_contains 'probe other-fleet' "$FAKE_STATE/events"
 
+new_case legacy-shipped-tags
+cat >>"$FAKE_STATE/legacy-values.yaml" <<'VALUES'
+tonNode:
+  name: test-tonnode
+  namespace: test-ns
+  image: ghcr.io/neodix42/mytonctrl:v1.0.5
+  tonImage: ghcr.io/ton-blockchain/ton:v2026.10-amd64
+VALUES
+TON_VALUES_FILE="$FAKE_STATE/legacy-values.yaml"
+FAKE_DESIRED_CTRL=ghcr.io/neodix42/mytonctrl:v1.0.5@sha256:ab45285c12ff1b7cc8cac8ccad9225727cf034e18cbdc52ef2e3cb2dbd8997c9
+FAKE_DESIRED_TON=ghcr.io/ton-blockchain/ton:v2026.10-amd64@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134
+run_case success source
+assert_patch_fields true true
+
 new_case noop
 run_case success main
 assert_contains 'Nothing to upgrade.' "$FAKE_STATE/output"

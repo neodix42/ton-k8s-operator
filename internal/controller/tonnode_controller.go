@@ -40,9 +40,12 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	tonv1alpha1 "github.com/neodix/ton-k8s-operator/api/v1alpha1"
 )
@@ -50,8 +53,14 @@ import (
 const stickyPlacementSpecHashAnnotationKey = "ton.ton.org/sticky-placement-spec-hash"
 
 const (
-	defaultImage                       = "ghcr.io/neodix42/mytonctrl:v1.0.0"
-	defaultTonImage                    = "ghcr.io/ton-blockchain/ton:v2026.08-amd64"
+	defaultImageTag                    = "ghcr.io/neodix42/mytonctrl:v1.0.0"
+	defaultImage                       = defaultImageTag + "@sha256:c8095e8d2e0256271430d4927c83e1587e71befcb7247bb8bf3e1ca7aa9e5402"
+	chartImageTag                      = "ghcr.io/neodix42/mytonctrl:v1.0.5"
+	chartImage                         = chartImageTag + "@sha256:ab45285c12ff1b7cc8cac8ccad9225727cf034e18cbdc52ef2e3cb2dbd8997c9"
+	defaultTonImageTag                 = "ghcr.io/ton-blockchain/ton:v2026.08-amd64"
+	defaultTonImage                    = defaultTonImageTag + "@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929"
+	chartTonImageTag                   = "ghcr.io/ton-blockchain/ton:v2026.10-amd64"
+	chartTonImage                      = chartTonImageTag + "@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134"
 	defaultReplicas              int32 = 1
 	defaultTonWorkSize                 = "700Gi"
 	defaultTonSourceSize               = "20Gi"
@@ -127,6 +136,7 @@ type TonNodeReconciler struct {
 // +kubebuilder:rbac:groups=ton.ton.org,resources=tonnodes/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
@@ -182,6 +192,9 @@ func (r *TonNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	serviceName := fmt.Sprintf("%s-%s", tonNode.Name, headlessServiceSuffix)
+	if err := r.reconcileValidatorServiceAccount(ctx, &tonNode); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.reconcileHeadlessService(ctx, &tonNode, serviceName); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -237,6 +250,11 @@ func (r *TonNodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Owns(&corev1.ServiceAccount{}).
+		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(r.tonNodesUsingDefaultPullSecrets),
+			builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
+				return object.GetName() == "default"
+			}))).
 		Named("tonnode").
 		Complete(r)
 }
@@ -374,6 +392,13 @@ func (r *TonNodeReconciler) reconcileStatefulSet(
 			}
 			previousTemplate.Spec.Affinity.NodeAffinity = desiredTemplate.Spec.Affinity.NodeAffinity
 			placementOnly = apiequality.Semantic.DeepDerivative(&desiredTemplate, previousTemplate)
+		}
+		// An operator upgrade can change pod identity without changing the CR.
+		// Roll out the new identity even when a previous scale-up set OnDelete.
+		previousPodSpec := &sts.Spec.Template.Spec
+		if previousPodSpec.ServiceAccountName != desiredTemplate.Spec.ServiceAccountName ||
+			!ptr.Equal(previousPodSpec.AutomountServiceAccountToken, desiredTemplate.Spec.AutomountServiceAccountToken) {
+			placementOnly = false
 		}
 		sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
 		// Growing a placement allowlist must not restart existing validators.
@@ -705,6 +730,7 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 		Ports:                    containerPorts,
 		VolumeMounts:             volumeMounts,
 		ReadinessProbe:           desiredRuntimeReadinessProbe(),
+		SecurityContext:          desiredRuntimeContainerSecurity(tonNode),
 	}
 	if len(tonNode.Spec.Args) > 0 {
 		container.Args = append([]string{"run"}, tonNode.Spec.Args...)
@@ -718,6 +744,11 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 		NodeSelector:                  desiredNodeSelector(tonNode),
 		Affinity:                      requiredPodAntiAffinity(labels, stickyNodeHostnames),
 		TerminationGracePeriodSeconds: ptr.To[int64](75),
+		SecurityContext: &corev1.PodSecurityContext{
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		ServiceAccountName:           validatorServiceAccountName(tonNode),
+		AutomountServiceAccountToken: ptr.To(false),
 		InitContainers: []corev1.Container{
 			desiredPersistentLayoutInitContainer(tonNode),
 			desiredTonExporterInitContainer(tonNode),
@@ -752,8 +783,11 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 				},
 			},
 		)
-		podSpec.InitContainers = append(podSpec.InitContainers, desiredKeyRestoreInitContainer(tonNode))
-		podSpec.Containers = append(podSpec.Containers, desiredKeyBackupSidecar(tonNode))
+		keyRestore := desiredKeyRestoreInitContainer(tonNode)
+		keyBackup := desiredKeyBackupSidecar(tonNode)
+		configureKeyAgentWorkloadIdentity(tonNode, &podSpec, &keyRestore, &keyBackup)
+		podSpec.InitContainers = append(podSpec.InitContainers, keyRestore)
+		podSpec.Containers = append(podSpec.Containers, keyBackup)
 		podSpec.Containers[0].ReadinessProbe.Exec.Command[2] = strings.TrimSpace(podSpec.Containers[0].ReadinessProbe.Exec.Command[2]) + fmt.Sprintf(
 			" && test -s '%s' && test -s '%s'\n",
 			strings.ReplaceAll("/var/ton-key-bundle/"+desiredKeyBundleFileName(tonNode), "'", "'\"'\"'"),
@@ -776,6 +810,7 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 			Image:                    "busybox:1.36",
 			ImagePullPolicy:          corev1.PullIfNotPresent,
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+			SecurityContext:          runtimeContainerSecurity("DAC_OVERRIDE"),
 			Command: []string{
 				"sh",
 				"-c",
@@ -931,6 +966,9 @@ func validateKeyManagementSpec(tonNode *tonv1alpha1.TonNode) string {
 
 	switch desiredKeyProvider(tonNode) {
 	case "vault":
+		if keySpec.WorkloadIdentityAudience != "" {
+			return "spec.keyManagement.workloadIdentityAudience requires provider=kms"
+		}
 		if strings.TrimSpace(desiredVaultTransitKey(tonNode)) == "" {
 			return "spec.keyManagement.vaultTransitKey is required for provider=vault"
 		}
@@ -939,8 +977,14 @@ func validateKeyManagementSpec(tonNode *tonv1alpha1.TonNode) string {
 			return "spec.keyManagement.kmsKeyID is required for provider=kms"
 		}
 		switch desiredKMSVendor(tonNode) {
-		case "aws", "gcp":
-			// ok
+		case "aws":
+			if keySpec.WorkloadIdentityAudience != "" && keySpec.WorkloadIdentityAudience != awsWorkloadIdentityAudience {
+				return "spec.keyManagement.workloadIdentityAudience must be sts.amazonaws.com for kmsVendor=aws"
+			}
+		case "gcp":
+			if keySpec.WorkloadIdentityAudience != "" && !gcpWorkloadIdentityAudience.MatchString(keySpec.WorkloadIdentityAudience) {
+				return "spec.keyManagement.workloadIdentityAudience must be a Google Cloud workload identity pool provider URL for kmsVendor=gcp"
+			}
 		default:
 			return "spec.keyManagement.kmsVendor must be aws or gcp for provider=kms"
 		}
@@ -987,7 +1031,7 @@ func desiredKeyAgentImage(tonNode *tonv1alpha1.TonNode) string {
 		return desiredImage(tonNode)
 	}
 	if image := strings.TrimSpace(tonNode.Spec.KeyManagement.Agent.Image); image != "" {
-		return image
+		return pinnedMyTonCtrlImage(image)
 	}
 	return desiredImage(tonNode)
 }
@@ -1144,6 +1188,7 @@ func desiredPersistentLayoutInitContainer(tonNode *tonv1alpha1.TonNode) corev1.C
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		Command:                  []string{"sh", "-ec", persistentLayoutScript},
 		Resources:                desiredKeyAgentResources(tonNode),
+		SecurityContext:          runtimeContainerSecurity("DAC_OVERRIDE"),
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: tonWorkClaimName, MountPath: "/mnt/ton-work"},
 			{Name: tonSourceClaim, MountPath: "/mnt/ton-src"},
@@ -1173,6 +1218,7 @@ func desiredKeyRestoreInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Contain
 		Env:                      desiredKeyAgentEnv(tonNode),
 		EnvFrom:                  desiredKeyAgentEnvFrom(tonNode),
 		Resources:                desiredKeyAgentResources(tonNode),
+		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		VolumeMounts: append(desiredKeyAgentVolumeMounts(),
 			corev1.VolumeMount{Name: tonWorkClaimName, MountPath: "/mnt/ton-work"}),
 	}
@@ -1188,6 +1234,7 @@ func desiredKeyBackupSidecar(tonNode *tonv1alpha1.TonNode) corev1.Container {
 		Env:                      desiredKeyAgentEnv(tonNode),
 		EnvFrom:                  desiredKeyAgentEnvFrom(tonNode),
 		Resources:                desiredKeyAgentResources(tonNode),
+		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		VolumeMounts:             desiredKeyAgentVolumeMounts(),
 		Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{
 			Exec: &corev1.ExecAction{Command: []string{"sh", "-ec", keyBundlePublicationScript + keyMemoryGuardScript + keyBackupFunctionsScript + `
@@ -2699,10 +2746,19 @@ func labelsForTonNode(tonNode *tonv1alpha1.TonNode) map[string]string {
 }
 
 func desiredImage(tonNode *tonv1alpha1.TonNode) string {
-	if image := strings.TrimSpace(tonNode.Spec.Image); image != "" {
+	return pinnedMyTonCtrlImage(strings.TrimSpace(tonNode.Spec.Image))
+}
+
+func pinnedMyTonCtrlImage(image string) string {
+	// Older CRDs and Helm releases stored the shipped defaults as tags.
+	switch image {
+	case "", defaultImageTag:
+		return defaultImage
+	case chartImageTag:
+		return chartImage
+	default:
 		return image
 	}
-	return defaultImage
 }
 
 func desiredImagePullPolicy(tonNode *tonv1alpha1.TonNode) corev1.PullPolicy {

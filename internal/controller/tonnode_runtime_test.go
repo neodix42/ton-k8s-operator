@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	chartassets "github.com/neodix/ton-k8s-operator/charts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/utils/ptr"
 )
 
 func TestRuntimePodStagesOfficialTonArtifacts(t *testing.T) {
@@ -88,6 +90,83 @@ func TestRuntimePodStagesOfficialTonArtifacts(t *testing.T) {
 	}
 	if pod.TerminationGracePeriodSeconds == nil || *pod.TerminationGracePeriodSeconds != 75 {
 		t.Errorf("termination grace = %v, want 75 seconds for upstream supervisor shutdown", pod.TerminationGracePeriodSeconds)
+	}
+}
+
+func TestRuntimePodSecurityContexts(t *testing.T) {
+	node := &tonv1alpha1.TonNode{Spec: tonv1alpha1.TonNodeSpec{
+		ConfigRef:     &corev1.LocalObjectReference{Name: "node-config"},
+		KeyManagement: &tonv1alpha1.TonNodeKeyManagementSpec{Enabled: true},
+	}}
+	pod := (&TonNodeReconciler{}).desiredPodTemplate(node, nil, corev1.EnvVar{}, nil).Spec
+	if pod.SecurityContext == nil || pod.SecurityContext.SeccompProfile == nil ||
+		pod.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("pod seccomp profile must use the runtime default: %+v", pod.SecurityContext)
+	}
+	wantCapabilities := map[string][]corev1.Capability{
+		tonContainerName:         {"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"},
+		persistentLayoutInitName: {"DAC_OVERRIDE"},
+		tonExporterInitName:      nil,
+		tonBinariesInitName:      nil,
+		"bootstrap-config":       {"DAC_OVERRIDE"},
+		"key-restore":            {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
+		"key-backup":             {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
+		restoreBootstrapName:     {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
+	}
+	for _, container := range append(pod.InitContainers, pod.Containers...) {
+		context := container.SecurityContext
+		if context == nil || ptr.Deref(context.AllowPrivilegeEscalation, true) {
+			t.Fatalf("%s must disable privilege escalation: %+v", container.Name, context)
+		}
+		capabilities, exists := wantCapabilities[container.Name]
+		if !exists || context.Capabilities == nil || !reflect.DeepEqual(context.Capabilities.Drop, []corev1.Capability{"ALL"}) ||
+			!reflect.DeepEqual(context.Capabilities.Add, capabilities) {
+			t.Errorf("%s has unexpected capabilities: %+v", container.Name, context.Capabilities)
+		}
+		delete(wantCapabilities, container.Name)
+	}
+	if len(wantCapabilities) != 0 {
+		t.Errorf("missing containers: %v", wantCapabilities)
+	}
+}
+
+func TestRuntimeEscalationPreservesCustomControllerUser(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		env        []corev1.EnvVar
+		args       []string
+		escalation bool
+	}{
+		{name: "root default"},
+		{name: "root explicit", env: []corev1.EnvVar{{Name: "MTC_USER", Value: "root"}}},
+		{name: "validator environment", env: []corev1.EnvVar{{Name: "MTC_USER", Value: "validator"}}, escalation: true},
+		{name: "validator arguments", env: []corev1.EnvVar{{Name: "MYTONCTRL_ARGS", Value: "--user validator"}}, escalation: true},
+		{
+			name: "root override",
+			env:  []corev1.EnvVar{{Name: "MYTONCTRL_ARGS", Value: "--user validator"}},
+			args: []string{"-u", "root"},
+		},
+		{
+			name: "dynamic user",
+			env: []corev1.EnvVar{{Name: "MTC_USER", ValueFrom: &corev1.EnvVarSource{
+				ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "settings"},
+					Key:                  "controller-user",
+				},
+			}}},
+			escalation: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node := &tonv1alpha1.TonNode{Spec: tonv1alpha1.TonNodeSpec{Env: test.env, Args: test.args}}
+			context := desiredRuntimeContainerSecurity(node)
+			if context.AllowPrivilegeEscalation == nil || *context.AllowPrivilegeEscalation != test.escalation {
+				t.Fatalf("want allowPrivilegeEscalation=%t, context=%+v", test.escalation, context)
+			}
+			if slices.Contains(context.Capabilities.Add, "AUDIT_WRITE") != test.escalation {
+				t.Errorf("AUDIT_WRITE must be available only when sudo is used: %+v", context.Capabilities)
+			}
+		})
 	}
 }
 
@@ -178,18 +257,27 @@ func TestRuntimeImageDefaultsAndIndependentPullPolicies(t *testing.T) {
 		tonPolicy        corev1.PullPolicy
 	}{
 		{
-			name: "published defaults", wantImage: "ghcr.io/neodix42/mytonctrl:v1.0.0",
-			wantTonImage:     "ghcr.io/ton-blockchain/ton:v2026.08-amd64",
-			controllerPolicy: corev1.PullAlways, tonPolicy: corev1.PullAlways,
+			name: "API defaults", wantImage: defaultImage, wantTonImage: defaultTonImage,
+			controllerPolicy: corev1.PullIfNotPresent, tonPolicy: corev1.PullIfNotPresent,
 		},
 		{
-			name: "only TON pinned", tonImage: " ghcr.io/ton-blockchain/ton" + digest + " ",
-			wantImage: "ghcr.io/neodix42/mytonctrl:v1.0.0", wantTonImage: "ghcr.io/ton-blockchain/ton" + digest,
+			name: "legacy API tags", image: defaultImageTag, tonImage: defaultTonImageTag,
+			wantImage: defaultImage, wantTonImage: defaultTonImage,
+			controllerPolicy: corev1.PullIfNotPresent, tonPolicy: corev1.PullIfNotPresent,
+		},
+		{
+			name: "legacy chart tags", image: chartImageTag, tonImage: chartTonImageTag,
+			wantImage: chartImage, wantTonImage: chartTonImage,
+			controllerPolicy: corev1.PullIfNotPresent, tonPolicy: corev1.PullIfNotPresent,
+		},
+		{
+			name: "only TON pinned", image: "ghcr.io/custom/mytonctrl:testing", tonImage: " ghcr.io/ton-blockchain/ton" + digest + " ",
+			wantImage: "ghcr.io/custom/mytonctrl:testing", wantTonImage: "ghcr.io/ton-blockchain/ton" + digest,
 			controllerPolicy: corev1.PullAlways, tonPolicy: corev1.PullIfNotPresent,
 		},
 		{
-			name: "only controller pinned", image: "ghcr.io/custom/mytonctrl" + digest,
-			wantImage: "ghcr.io/custom/mytonctrl" + digest, wantTonImage: "ghcr.io/ton-blockchain/ton:v2026.08-amd64",
+			name: "only controller pinned", image: "ghcr.io/custom/mytonctrl" + digest, tonImage: "ghcr.io/custom/ton:testing",
+			wantImage: "ghcr.io/custom/mytonctrl" + digest, wantTonImage: "ghcr.io/custom/ton:testing",
 			controllerPolicy: corev1.PullIfNotPresent, tonPolicy: corev1.PullAlways,
 		},
 		{

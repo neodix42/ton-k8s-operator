@@ -61,8 +61,8 @@ tonNode:
   namespace: ""
   labels: {}
   # MyTonCtrl runtime and the official TON binary exporter are versioned independently.
-  image: ghcr.io/neodix42/mytonctrl:v1.0.5
-  tonImage: ghcr.io/ton-blockchain/ton:v2026.10-amd64
+  image: ghcr.io/neodix42/mytonctrl:v1.0.5@sha256:ab45285c12ff1b7cc8cac8ccad9225727cf034e18cbdc52ef2e3cb2dbd8997c9
+  tonImage: ghcr.io/ton-blockchain/ton:v2026.10-amd64@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134
   # Installation flags: mode, network, dump download, and relaxed minimum requirements.
   args:
     - -m
@@ -115,6 +115,7 @@ tonNode:
     vaultTransitKey: ton-validator
     kmsKeyID: ""
     kmsVendor: aws
+    workloadIdentityAudience: ""
     inMemory:
       keysSizeLimit: 128Mi
       walletsSizeLimit: 512Mi

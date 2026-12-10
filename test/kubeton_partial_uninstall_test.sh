@@ -63,4 +63,60 @@ bash -euo pipefail -c '
   fi
 ' _ "$repo_root/charts/ton-k8s-operator/kubeton" >"$test_dir/pod-read.log" 2>&1
 
-echo 'kubeton partial-uninstall shutdown checks: PASS'
+# Repeated storage refusals should produce one summary while preserving the
+# incomplete status, the leftover list, and independent API errors.
+bash -euo pipefail -c '
+  source "$1"
+  require_bin() { :; }
+  confirm_or_exit() { :; }
+  list_ton_statefulsets() { :; }
+  stop_ton_for_destructive_cleanup() { :; }
+  cleanup_kubectl_debug_pods() { :; }
+  cleanup_observability_resources() { :; }
+  cleanup_operator_release() { :; }
+  cleanup_vault_release() { :; }
+  cleanup_encrypted_storage_class() { :; }
+  cleanup_longhorn_release() { :; }
+  cleanup_kubeton_managed_labeled_resources() { :; }
+  verify_uninstall_leftovers() { echo "LocalPathCleanupLedger default/test-cleanup-ledger" >&2; return 1; }
+  local_path_pv_host_path() { echo /mnt/ton-work; }
+  local_path_pv_matches_claim() { :; }
+  local_path_pv_is_provisioned_by_local_path() { return 1; }
+  kubectl() {
+    case "$*" in
+      "get namespace vault "*) echo ns-uid ;;
+      "-n vault get pvc data-vault-0 "*) echo live-pvc-uid ;;
+      *) echo "unexpected kubectl call: $*" >&2; return 1 ;;
+    esac
+  }
+  delete_ton_pvcs_for_statefulsets() {
+    rows=()
+    local -a retained_rows=($'"'"'pv-retained\tdefault/ton-work-tonnode-0\tpv-uid\tpvc-uid\tRetain'"'"')
+    if append_local_path_exact_cleanup_rows_for_pv pv-native default/ton-work-tonnode-0 rows ||
+      delete_recorded_pv_cleanup_targets retained_rows uninstall ||
+      recorded_pvc_is_absent_and_unmounted vault/data-vault-0 old-pvc-uid; then
+      echo "storage guard unexpectedly allowed cleanup" >&2
+      exit 1
+    fi
+    echo "Error: could not inspect PVC default/unavailable." >&2
+    return 1
+  }
+  delete_stale_ton_pvcs_without_fleet() { delete_ton_pvcs_for_statefulsets; }
+  if run_uninstall; then
+    echo "uninstall unexpectedly succeeded" >&2
+    exit 1
+  fi
+  # Outside uninstall, the guard still prints its detailed reason.
+  recorded_pvc_is_absent_and_unmounted vault/data-vault-0 old-pvc-uid >"$2" 2>&1 && exit 1
+  grep -Fq "PVC vault/data-vault-0 exists (UID live-pvc-uid)" "$2"
+' _ "$repo_root/charts/ton-k8s-operator/kubeton" "$test_dir/direct-refusal.log" +  >"$test_dir/repeated-storage.log" 2>&1 || { cat "$test_dir/repeated-storage.log" >&2; exit 1; }
+
+test "$(grep -Fc 'some storage cleanup was deferred' "$test_dir/repeated-storage.log")" -eq 1
+if grep -Eq 'refusing host cleanup|confirmed-purge authorization|exists \(UID|unexpected' "$test_dir/repeated-storage.log"; then
+  cat "$test_dir/repeated-storage.log" >&2
+  exit 1
+fi
+grep -Fq 'Error: could not inspect PVC default/unavailable.' "$test_dir/repeated-storage.log"
+grep -Fq 'LocalPathCleanupLedger default/test-cleanup-ledger' "$test_dir/repeated-storage.log"
+
+echo 'kubeton partial-uninstall shutdown and storage reporting checks: PASS'

@@ -460,9 +460,9 @@ func TestDesiredImagePullPolicy(t *testing.T) {
 		want  corev1.PullPolicy
 	}{
 		{
-			name:  "versioned tag uses pull always",
-			image: "ghcr.io/neodix42/mytonctrl:v1.0.0",
-			want:  corev1.PullAlways,
+			name:  "legacy API tag uses pinned digest",
+			image: defaultImageTag,
+			want:  corev1.PullIfNotPresent,
 		},
 		{
 			name:  "latest tag uses pull always",
@@ -503,9 +503,9 @@ func TestDesiredKeyAgentImagePullPolicy(t *testing.T) {
 		want    corev1.PullPolicy
 	}{
 		{
-			name:    "default key-agent image uses pull always",
+			name:    "default key-agent image uses pinned digest",
 			tonNode: &tonv1alpha1.TonNode{},
-			want:    corev1.PullAlways,
+			want:    corev1.PullIfNotPresent,
 		},
 		{
 			name: "versioned key-agent image uses pull always",
@@ -513,7 +513,7 @@ func TestDesiredKeyAgentImagePullPolicy(t *testing.T) {
 				Spec: tonv1alpha1.TonNodeSpec{
 					KeyManagement: &tonv1alpha1.TonNodeKeyManagementSpec{
 						Agent: tonv1alpha1.TonNodeKeyAgentSpec{
-							Image: "ghcr.io/neodix42/mytonctrl:v1.0.0",
+							Image: "ghcr.io/example/mytonctrl:testing",
 						},
 					},
 				},

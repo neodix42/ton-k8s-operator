@@ -113,6 +113,30 @@ func TestScaleUpPreservesExistingValidators(t *testing.T) {
 	if migrated := reconcile(); migrated.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
 		t.Fatal("operator upgrade would roll existing validators while fixing Pending placement")
 	}
+	// A placement-only update may have left an existing fleet on OnDelete.
+	// An old pod identity must roll out even when the TonNode spec is unchanged.
+	beforeHardening := reconcile()
+	beforeHardening.Spec.Template.Spec.ServiceAccountName = "default"
+	beforeHardening.Spec.Template.Spec.AutomountServiceAccountToken = nil
+	if err := reconciler.Update(ctx, beforeHardening); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		hardened := reconcile()
+		if hardened.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
+			t.Fatalf("reconcile %d did not roll validators onto the hardened identity", attempt)
+		}
+		if hardened.Spec.Template.Spec.ServiceAccountName == "" || hardened.Spec.Template.Spec.ServiceAccountName == "default" ||
+			!ptr.Equal(hardened.Spec.Template.Spec.AutomountServiceAccountToken, ptr.To(false)) {
+			t.Fatal("hardened pod identity was not restored")
+		}
+	}
+	// An intentional image upgrade also exits OnDelete independently of pod identity.
+	beforeUpgrade := reconcile()
+	beforeUpgrade.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType
+	if err := reconciler.Update(ctx, beforeUpgrade); err != nil {
+		t.Fatal(err)
+	}
 	tonNode.Spec.Image = "controller:new"
 	upgraded := reconcile()
 	if upgraded.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {

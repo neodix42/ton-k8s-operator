@@ -7,6 +7,7 @@ import (
 	tonv1alpha1 "github.com/neodix/ton-k8s-operator/api/v1alpha1"
 	chartassets "github.com/neodix/ton-k8s-operator/charts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -64,10 +65,15 @@ test -s /var/ton-work/controller/initialized.json \
 )
 
 func desiredTonImage(tonNode *tonv1alpha1.TonNode) string {
-	if image := strings.TrimSpace(tonNode.Spec.TonImage); image != "" {
+	image := strings.TrimSpace(tonNode.Spec.TonImage)
+	switch image {
+	case "", defaultTonImageTag:
+		return defaultTonImage
+	case chartTonImageTag:
+		return chartTonImage
+	default:
 		return image
 	}
-	return defaultTonImage
 }
 
 func desiredTonImagePullPolicy(tonNode *tonv1alpha1.TonNode) corev1.PullPolicy {
@@ -84,6 +90,7 @@ func desiredTonExporterInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Contai
 		ImagePullPolicy:          desiredImagePullPolicy(tonNode),
 		Command:                  []string{"/bin/sh", "-ec", tonExporterScript},
 		Resources:                desiredKeyAgentResources(tonNode),
+		SecurityContext:          runtimeContainerSecurity(),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: tonExporterVolume, MountPath: "/scripts"},
@@ -100,12 +107,37 @@ func desiredTonBinariesInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Contai
 		Command:                  []string{"/bin/sh", "/scripts/export-ton.sh"},
 		Env:                      []corev1.EnvVar{{Name: "TON_IMAGE_REF", Value: desiredTonImage(tonNode)}},
 		Resources:                desiredKeyAgentResources(tonNode),
+		SecurityContext:          runtimeContainerSecurity(),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: tonExporterVolume, MountPath: "/scripts", ReadOnly: true},
 			{Name: tonArtifactsVolume, MountPath: "/ton-artifacts"},
 		},
 	}
+}
+
+func runtimeContainerSecurity(capabilities ...corev1.Capability) *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+			Add:  capabilities,
+		},
+	}
+}
+
+func desiredRuntimeContainerSecurity(tonNode *tonv1alpha1.TonNode) *corev1.SecurityContext {
+	// MyTonCtrl initializes ownership and supervises services that run under
+	// separate users. The validator-engine process drops to the validator user.
+	context := runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID")
+	topology, message := resolveInstallationTopology(tonNode)
+	if message == "" && (topology.userDynamic || (topology.user != "" && topology.user != "root")) {
+		// Non-root MyTonCtrl service users use sudo to access the root-only
+		// supervisor. Retain sudo's ability to write audit records.
+		context.AllowPrivilegeEscalation = ptr.To(true)
+		context.Capabilities.Add = append(context.Capabilities.Add, "AUDIT_WRITE")
+	}
+	return context
 }
 
 func desiredRuntimeReadinessProbe() *corev1.Probe {
@@ -133,6 +165,7 @@ func desiredRestoreNodeBootstrapInitContainer(main corev1.Container) corev1.Cont
 		Env:                      source.Env,
 		EnvFrom:                  source.EnvFrom,
 		Resources:                source.Resources,
+		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		VolumeMounts:             source.VolumeMounts,
 	}
 }

@@ -76,6 +76,9 @@ spec:
     kmsVendor: {{ . }}
     {{- end }}
     {{- end }}
+    {{- with .workloadIdentityAudience }}
+    workloadIdentityAudience: {{ . | quote }}
+    {{- end }}
     inMemory:
       keysSizeLimit: {{ .inMemory.keysSizeLimit }}
       walletsSizeLimit: {{ .inMemory.walletsSizeLimit }}

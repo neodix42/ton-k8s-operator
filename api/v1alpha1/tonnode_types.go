@@ -27,12 +27,12 @@ import (
 // TonNodeSpec defines the desired state of TonNode.
 type TonNodeSpec struct {
 	// Image is the MyTonCtrl runtime image, which installs and supervises the TON node.
-	// +kubebuilder:default:="ghcr.io/neodix42/mytonctrl:v1.0.0"
+	// +kubebuilder:default:="ghcr.io/neodix42/mytonctrl:v1.0.0@sha256:c8095e8d2e0256271430d4927c83e1587e71befcb7247bb8bf3e1ca7aa9e5402"
 	Image string `json:"image,omitempty"`
 
 	// TonImage is the official TON image that exports the binaries and Fift libraries.
 	// It is independent of the MyTonCtrl runtime image.
-	// +kubebuilder:default:="ghcr.io/ton-blockchain/ton:v2026.08-amd64"
+	// +kubebuilder:default:="ghcr.io/ton-blockchain/ton:v2026.08-amd64@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929"
 	TonImage string `json:"tonImage,omitempty"`
 
 	// Args contains MyTonCtrl installation flags passed after the run subcommand.
@@ -221,6 +221,11 @@ type TonNodeKeyManagementSpec struct {
 	// +kubebuilder:validation:Enum=aws;gcp
 	// +optional
 	KMSVendor string `json:"kmsVendor,omitempty"`
+
+	// WorkloadIdentityAudience enables a short-lived Kubernetes token for KMS key agents.
+	// Use sts.amazonaws.com for AWS or the workload identity pool provider URL for GCP.
+	// +optional
+	WorkloadIdentityAudience string `json:"workloadIdentityAudience,omitempty"`
 
 	// InMemory configures tmpfs mounts for live key files.
 	// +optional

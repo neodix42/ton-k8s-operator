@@ -22,8 +22,13 @@ the operator and start the TON fleet.
 
 Kubernetes operator for [MyTonCtrl](https://github.com/neodix42/mytonctrl), built with Go + Kubebuilder. Each TON pod uses two independently selected images:
 
-- `tonNode.image` / `spec.image`: `ghcr.io/neodix42/mytonctrl:v1.0.0`, which runs MyTonCtrl and supervises TON services.
-- `tonNode.tonImage` / `spec.tonImage`: `ghcr.io/ton-blockchain/ton:v2026.08-amd64`, which supplies the official TON executables, Fift libraries and smart-contract scripts.
+- `tonNode.image` / `spec.image` runs MyTonCtrl and supervises TON services.
+- `tonNode.tonImage` / `spec.tonImage` supplies the official TON executables, Fift libraries and smart-contract scripts.
+
+The chart and API defaults pin both images by OCI digest. The operator also pins the
+exact default tags stored by older releases when it reconciles their Pods. Custom
+image selections remain supported. Use a digest for custom images whose contents
+must stay fixed across restarts. See [validator image provenance](SECURITY.md#15-validator-image-provenance).
 
 The `stage-ton-exporter` init container takes the exporter script from the MyTonCtrl image. The `export-ton-binaries` init container runs it in the official TON image, bypassing that image's normal entrypoint, and exports its artifacts into a shared `emptyDir`. MyTonCtrl mounts `/ton-artifacts` read-only and selects a private `/run/ton-active` snapshot before starting services. Changing either image rolls the pod; application code and binaries are supplied by the images.
 
@@ -94,8 +99,8 @@ Set arguments as a YAML array; each flag and value is a separate element. This e
 
 ```yaml
 tonNode:
-  image: ghcr.io/neodix42/mytonctrl:v1.0.0
-  tonImage: ghcr.io/ton-blockchain/ton:v2026.08-amd64
+  image: ghcr.io/neodix42/mytonctrl:v1.0.0@sha256:c8095e8d2e0256271430d4927c83e1587e71befcb7247bb8bf3e1ca7aa9e5402
+  tonImage: ghcr.io/ton-blockchain/ton:v2026.08-amd64@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929
   args: ["-m", "liteserver", "-n", "mainnet", "-d", "-i"]
 ```
 
@@ -2465,17 +2470,20 @@ cd charts/ton-k8s-operator
 Use the dedicated scripts to update the operator release or an individual runtime image:
 
 ```bash
-# A) Operator release (bumps operator + chart versions; keeps both TON runtime image tags unchanged)
+# A) Update the operator and chart versions
 ./upgrade-ton-operator.sh 0.5.27
 
-# B) Update only the MyTonCtrl image tag
-./upgrade-mytonctrl-only.sh v1.0.0
+# B) Update the MyTonCtrl image pin
+./upgrade-mytonctrl-only.sh "v1.0.0@sha256:${MYTONCTRL_DIGEST}"
 
-# C) Update only the official TON image tag
-./upgrade-ton-image-only.sh v2026.08-amd64
+# C) Update the official TON image pin
+./upgrade-ton-image-only.sh "v2026.08-amd64@sha256:${TON_DIGEST}"
 ```
 
-The image helpers update only their corresponding image tag in the chart values files. They leave chart and operator versions and installer release URLs unchanged.
+Set the digest variables to the 64 hexadecimal characters from your reviewed
+image references. The image helpers write their corresponding image pin in both
+chart values files. A tag-only invocation uses Docker Buildx to resolve the
+registry's current digest. Review image provenance before deploying a new pin.
 
 To apply image changes to an existing fleet, edit `tonNode.image` and/or
 `tonNode.tonImage` in the local `tonnode-values.yaml` (or `TON_VALUES_FILE`), then run:
@@ -2555,7 +2563,8 @@ helm upgrade ton-k8s-operator . \
   --rollback-on-failure --wait --timeout 40m
 ```
 
-To update MyTonCtrl or TON independently, keep the operator version and set the corresponding image explicitly:
+To update MyTonCtrl or TON independently, keep the operator version and set the
+corresponding image variable to its full digest-pinned reference.
 
 ```bash
 kubectl apply -f crds/ton.ton.org_tonnodes.yaml
@@ -2564,8 +2573,8 @@ helm upgrade ton-k8s-operator . \
   -n ton-k8s-operator-system \
   -f operator-values.yaml \
   -f tonnode-values.yaml \
-  --set-string tonNode.image=ghcr.io/neodix42/mytonctrl:<mytonctrl-tag> \
-  --set-string tonNode.tonImage=ghcr.io/ton-blockchain/ton:<ton-tag> \
+  --set-string "tonNode.image=${MYTONCTRL_IMAGE_REF}" \
+  --set-string "tonNode.tonImage=${TON_IMAGE_REF}" \
   --rollback-on-failure --wait --timeout 40m
 ```
 
@@ -2607,8 +2616,8 @@ helm upgrade ton-k8s-operator . \
   -n ton-k8s-operator-system \
   -f operator-values.yaml \
   -f tonnode-values.yaml \
-  --set-string tonNode.image=ghcr.io/neodix42/mytonctrl:<old-mytonctrl-tag> \
-  --set-string tonNode.tonImage=ghcr.io/ton-blockchain/ton:<old-ton-tag> \
+  --set-string "tonNode.image=${PREVIOUS_MYTONCTRL_IMAGE_REF}" \
+  --set-string "tonNode.tonImage=${PREVIOUS_TON_IMAGE_REF}" \
   --rollback-on-failure --wait --timeout 40m
 ```
 
@@ -2740,6 +2749,9 @@ spec:
 ## Key and Secret Strategy
 
 Each replica stores TON state in per-pod PVCs and generates keys on the first start.
+Validator Pods use a dedicated service account with automatic token mounting
+disabled. For rollout behavior, process privileges, and projected AWS or GCP
+KMS credentials, see [the validator security model](SECURITY.md#14-validator-service-account-and-rollout).
 
 With `spec.keyManagement.enabled: true` (the default in `tonnode-values.yaml`):
 - controller state, node keys, wallet files and validator keyring are plaintext in tmpfs; backup and restore staging also uses memory

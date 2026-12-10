@@ -74,6 +74,14 @@ func splitInstallationArgs(value string) ([]string, error) {
 }
 
 func validateInstallationArgs(node *tonv1alpha1.TonNode) string {
+	topology, message := resolveInstallationTopology(node)
+	if message != "" {
+		return message
+	}
+	return topology.validate(keyManagementEnabled(node))
+}
+
+func resolveInstallationTopology(node *tonv1alpha1.TonNode) (installationTopology, string) {
 	environment := make(map[string]corev1.EnvVar, len(node.Spec.Env))
 	for _, variable := range node.Spec.Env {
 		environment[variable.Name] = variable
@@ -81,18 +89,18 @@ func validateInstallationArgs(node *tonv1alpha1.TonNode) string {
 	var args []string
 	if variable, exists := environment["MYTONCTRL_ARGS"]; exists {
 		if variable.ValueFrom != nil {
-			return "spec.env MYTONCTRL_ARGS must be literal so the operator can validate storage paths and node services"
+			return installationTopology{}, "spec.env MYTONCTRL_ARGS must be literal so the operator can validate storage paths and node services"
 		}
 		var err error
 		args, err = splitInstallationArgs(variable.Value)
 		if err != nil {
-			return fmt.Sprintf("spec.env MYTONCTRL_ARGS contains invalid quoting: %v", err)
+			return installationTopology{}, fmt.Sprintf("spec.env MYTONCTRL_ARGS contains invalid quoting: %v", err)
 		}
 	}
 	args = append(args, node.Spec.Args...)
 
 	if message := validateInstallationEnvironment(environment); message != "" {
-		return message
+		return installationTopology{}, message
 	}
 
 	// Upstream applies the environment first, then MYTONCTRL_ARGS, then the
@@ -101,9 +109,9 @@ func validateInstallationArgs(node *tonv1alpha1.TonNode) string {
 	topology.work, topology.workDynamic = installationEnvValue(environment, "TON_WORK_DIR", "/var/ton-work")
 	topology.user, topology.userDynamic = installationEnvValue(environment, "MTC_USER", "root")
 	if message := validateInstallationOptions(args, &topology); message != "" {
-		return message
+		return installationTopology{}, message
 	}
-	return topology.validate(keyManagementEnabled(node))
+	return topology, ""
 }
 
 func validateInstallationEnvironment(environment map[string]corev1.EnvVar) string {

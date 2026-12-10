@@ -81,6 +81,65 @@ Examples:
 
 This model significantly reduces accidental exposure and at-rest leakage, but it does not protect against fully privileged administrators. That requires stronger controls (separation of duties, break-glass process, audited privileged access, HSM-backed signing).
 
+### 1.4 Validator service account and rollout
+
+Each TonNode gets a dedicated ServiceAccount in its namespace. The operator
+creates no RBAC bindings for it, and the validator Pod and account both disable
+automatic API-token mounting. The operator's own ServiceAccount manages these
+resources. Review any cluster-wide grants to service account groups separately.
+
+Upgrading the operator rolls existing validator Pods onto the new identity,
+including StatefulSets left on `OnDelete` after a placement expansion.
+Existing Pods keep their original identity until replaced. A single replica
+has a restart window. Configure any required provider trust for the new
+ServiceAccount before the rollout.
+
+The validator Pod uses `RuntimeDefault` seccomp. Its containers drop all
+capabilities, then add back only those needed, such as changing ownership of
+restored files and switching service UIDs. The current MyTonCtrl image starts
+as root to prepare files and supervise services. It launches
+`validator-engine` as the unprivileged `validator` user. Privilege escalation
+is disabled by default. An explicitly selected non-root MyTonCtrl service user
+retains the image's sudo-based supervisor access for compatibility.
+The main container drops `NET_RAW`. The upstream `ping` executable requires
+that capability, so ping-based latency samples may be unavailable.
+
+A compromised runtime can still read the wallet keys it uses locally. Keeping
+those keys outside the runtime requires a separate signer or signing hardware
+that holds the keys and enforces signing policy.
+
+### 1.5 Validator image provenance
+
+The MyTonCtrl and TON defaults use OCI index digests. The index binds each
+platform manifest to its BuildKit provenance. For the defaults below, the
+provenance subject digests matched the platform manifests, and the claimed
+source revisions matched the corresponding successful publisher workflow runs.
+
+| Image tag | Source revision | Publisher workflow run |
+| --- | --- | --- |
+| MyTonCtrl `v1.0.0` | `b918bf5938a8eb689bb41c26bc1de8b6fc097438` | [Publish tagged Docker image](https://github.com/neodix42/mytonctrl/actions/runs/37578812214) |
+| MyTonCtrl `v1.0.5` | `70a570586eeec402d4ac1ee9acfc4c4270dfb6d5` | [Publish tagged Docker image](https://github.com/neodix42/mytonctrl/actions/runs/39399432134) |
+| TON `v2026.08-amd64` | `3d478cbde854be03a18ab2a59f8fc3c565cf7d14` | [Publish TON Ubuntu image](https://github.com/ton-blockchain/ton/actions/runs/32034760627) |
+| TON `v2026.10-amd64` | `857b8a57a178e6ae0fe7fa86e7d81c5233de8560` | [Publish TON Ubuntu image](https://github.com/ton-blockchain/ton/actions/runs/39263455761) |
+
+The published BuildKit statements are unsigned. These pins depend on trusting
+GHCR and the publishers at the time of review. A custom tag still resolves from
+its registry and can move independently of the operator.
+
+For releases that supply signed GitHub attestations, verify the digest with a
+GitHub CLI version that supports artifact attestations. Set the variables to
+full `repository@sha256:digest` references and require the expected publishing
+workflow.
+
+```bash
+gh attestation verify "oci://${MYTONCTRL_IMAGE_REF}" \
+  --repo neodix42/mytonctrl \
+  --signer-workflow neodix42/mytonctrl/.github/workflows/docker-publish-tag.yml
+gh attestation verify "oci://${TON_IMAGE_REF}" \
+  --repo ton-blockchain/ton \
+  --signer-workflow ton-blockchain/ton/.github/workflows/docker-ubuntu-image.yml
+```
+
 ## 2. Architecture Overview
 
 When `spec.keyManagement.enabled=true`, operator configures:
@@ -172,10 +231,15 @@ Validation rules enforced by the operator:
 - `credentialsSecretRef.name` is required when enabled
 - `provider=vault` requires `vaultTransitKey`
 - `provider=kms` requires `kmsKeyID` and `kmsVendor` (`aws` or `gcp`)
+- `workloadIdentityAudience` enables token projection when `provider=kms`
 
 ## 4. Provider Secret Requirements
 
-The credentials secret is injected into init/sidecar containers via `envFrom`.
+Vault and standard KMS credentials are injected via `envFrom` into `key-restore`
+and `key-backup`. With `workloadIdentityAudience` set, those two containers
+receive a 10-minute projected token and the provider settings listed below.
+The token and the SDK credential cache are mounted only in those containers.
+The account name is `<TonNode name>-validator` in the TonNode namespace.
 
 ### 4.1 Vault (`provider: vault`)
 
@@ -206,7 +270,7 @@ Bare-metal automated profile (`kubeton start` or `kubeton bootstrap-baremetal`) 
 
 ### 4.2 AWS KMS (`provider: kms`, `kmsVendor: aws`)
 
-Usually required in secret (unless workload identity/IRSA is used):
+For AWS access keys, supply the following in the Secret.
 
 - `AWS_REGION`
 - `AWS_ACCESS_KEY_ID`
@@ -214,6 +278,14 @@ Usually required in secret (unless workload identity/IRSA is used):
 - optional `AWS_SESSION_TOKEN`
 
 `KMS_KEY_ID` is normally provided in CR (`spec.keyManagement.kmsKeyID`).
+
+For AWS workload identity, set `spec.keyManagement.workloadIdentityAudience`
+to `sts.amazonaws.com`. Supply `AWS_ROLE_ARN` and `AWS_REGION` in the Secret.
+Configure the IAM role trust policy for the cluster OIDC issuer, audience
+`sts.amazonaws.com`, and subject `system:serviceaccount:<namespace>:<TonNode name>-validator`.
+Grant the role encrypt and decrypt access to the configured KMS key.
+Omit webhook-triggering IAM annotations on this ServiceAccount so credentials
+stay in the key agents. [Amazon EKS identity best practices](https://docs.aws.amazon.com/eks/latest/best-practices/identity-and-access-management.html)
 
 ### 4.3 GCP KMS (`provider: kms`, `kmsVendor: gcp`)
 
@@ -224,7 +296,24 @@ Required environment variables:
 - `KMS_KEY_RING`
 - `KMS_KEY_ID` (CryptoKey name)
 
-Authentication should be done via Workload Identity or by mounting a service account key (less preferred).
+For GCP workload identity, configure a workload identity pool provider for
+the cluster's Kubernetes issuer and bind its KMS access to the dedicated
+ServiceAccount subject. Set `spec.keyManagement.workloadIdentityAudience` to
+`https://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL_ID/providers/PROVIDER_ID`.
+Generate a file-sourced external account credential configuration with
+`gcloud iam workload-identity-pools create-cred-config`, using
+`--credential-source-file=/var/run/secrets/ton-key-agent/token` and
+`--credential-source-type=text`. Store the JSON under `gcp-credential-config.json`
+in the Secret alongside `KMS_PROJECT_ID`, `KMS_LOCATION`, and `KMS_KEY_RING`.
+[Google Cloud federation with Kubernetes](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-kubernetes)
+
+The projected-token integration uses an OIDC provider for AWS or GCP.
+Cloud credentials exposed through node metadata, the GKE metadata server,
+or a pod-wide identity injector can be reached from other containers in
+the Pod. Migrate existing ambient IAM bindings to the projected-token flow,
+remove equivalent ambient KMS access, and restrict node metadata access
+through cluster networking controls. Apply the updated TonNode CRD before
+using the field in a Helm upgrade.
 
 ## 5. Encryption Workflow
 
@@ -420,12 +509,10 @@ Note: this is outside the operator scope and must be implemented by cluster admi
 1. Restrict RBAC:
 - deny broad `pods/exec` and secret read access to regular operators.
 
-2. Use workload identity over static cloud credentials:
-- AWS IRSA / EKS Pod Identity
-- GCP Workload Identity
+2. Use the scoped workload identity integration in section 4 for AWS or GCP KMS.
 
 3. NetworkPolicy:
-- allow sidecar/init egress only to Vault/KMS endpoints.
+- restrict validator Pod egress to the required TON, DNS, and provider endpoints.
 
 4. Pod security:
 - keep `allowPrivilegeEscalation=false`

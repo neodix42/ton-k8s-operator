@@ -213,7 +213,7 @@ spec:
                   type: object
                 type: array
               image:
-                default: ghcr.io/neodix42/mytonctrl:v1.0.0
+                default: ghcr.io/neodix42/mytonctrl:v1.0.0@sha256:c8095e8d2e0256271430d4927c83e1587e71befcb7247bb8bf3e1ca7aa9e5402
                 description: Image is the MyTonCtrl runtime image, which installs
                   and supervises the TON node.
                 type: string
@@ -389,6 +389,11 @@ spec:
                   vaultTransitKey:
                     description: VaultTransitKey is required when provider=vault.
                     type: string
+                  workloadIdentityAudience:
+                    description: |-
+                      WorkloadIdentityAudience enables a short-lived Kubernetes token for KMS key agents.
+                      Use sts.amazonaws.com for AWS or the workload identity pool provider URL for GCP.
+                    type: string
                 type: object
               network:
                 description: Network defines TON networking parameters passed via
@@ -548,7 +553,7 @@ spec:
                     type: string
                 type: object
               tonImage:
-                default: ghcr.io/ton-blockchain/ton:v2026.08-amd64
+                default: ghcr.io/ton-blockchain/ton:v2026.08-amd64@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929
                 description: |-
                   TonImage is the official TON image that exports the binaries and Fift libraries.
                   It is independent of the MyTonCtrl runtime image.
@@ -696,6 +701,16 @@ rules:
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - create
+  - get
+  - list
+  - update
   - watch
 - apiGroups:
   - ""

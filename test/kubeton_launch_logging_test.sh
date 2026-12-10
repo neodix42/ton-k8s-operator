@@ -1391,8 +1391,8 @@ YAML
     fi
     return 0
   }
-  [[ "$(resolve_main_wallet_image)" == "ghcr.io/ton-blockchain/ton:v2026.08-amd64" ]] \
-    || fail "main-wallet borrowed the unrelated MyTonCtrl release tag"
+  [[ "$(resolve_main_wallet_image)" == "ghcr.io/ton-blockchain/ton:v2026.08-amd64@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929" ]] \
+    || fail "main-wallet did not pin the legacy TON artifact tag"
   live_image="ghcr.io/ton-blockchain/ton:v2026.07-amd64"
   [[ "$(resolve_main_wallet_image)" == "$live_image" ]] \
     || fail "main-wallet ignored the currently deployed TON artifact release"

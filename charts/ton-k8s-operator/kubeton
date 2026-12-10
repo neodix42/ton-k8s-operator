@@ -4350,6 +4350,22 @@ extract_image_tag() {
   printf '%s' "${ref##*:}"
 }
 
+pin_shipped_validator_image() {
+  # Match the controller's handling of image tags stored by older releases.
+  local image="$1"
+  case "$image" in
+    ghcr.io/neodix42/mytonctrl:v1.0.0)
+      image+="@sha256:c8095e8d2e0256271430d4927c83e1587e71befcb7247bb8bf3e1ca7aa9e5402" ;;
+    ghcr.io/neodix42/mytonctrl:v1.0.5)
+      image+="@sha256:ab45285c12ff1b7cc8cac8ccad9225727cf034e18cbdc52ef2e3cb2dbd8997c9" ;;
+    ghcr.io/ton-blockchain/ton:v2026.08-amd64)
+      image+="@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929" ;;
+    ghcr.io/ton-blockchain/ton:v2026.10-amd64)
+      image+="@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134" ;;
+  esac
+  printf '%s' "$image"
+}
+
 resolve_main_wallet_image() {
   local explicit_image ton_image tag
 
@@ -4369,7 +4385,7 @@ resolve_main_wallet_image() {
   # Preserve a pinned digest and alternate artifact registry unless a helper
   # repository override was explicitly selected.
   if [[ "$MAIN_WALLET_IMAGE_REPOSITORY" == "ghcr.io/ton-blockchain/ton" ]]; then
-    printf '%s' "$ton_image"
+    pin_shipped_validator_image "$ton_image"
     return 0
   fi
 
@@ -11468,7 +11484,7 @@ append_local_path_exact_cleanup_rows_for_pv() {
     return 1
   fi
   if ! local_path_pv_is_provisioned_by_local_path "$pv"; then
-    echo "Error: refusing host cleanup for PV ${pv}: it has hostPath data but is not a verified local-path PV." >&2
+    report_storage_cleanup_refusal "Error: refusing host cleanup for PV ${pv}: it contains node-local data but is not a verified Rancher local-path PV."
     return 1
   fi
 
@@ -12578,7 +12594,7 @@ recorded_pvc_is_absent_and_unmounted() {
     fi
     live_pvc_uid="$(trim_whitespace "$live_pvc_uid")"
     if [[ -n "$live_pvc_uid" ]]; then
-      echo "Error: refusing storage cleanup: PVC ${ns}/${pvc} exists again (UID ${live_pvc_uid})." >&2
+      report_storage_cleanup_refusal "Error: refusing storage cleanup: PVC ${ns}/${pvc} exists (UID ${live_pvc_uid})."
       return 1
     fi
   fi
@@ -12772,7 +12788,7 @@ delete_recorded_pv_cleanup_targets() {
         ! retained_purge_record_is_authorized "$pv" "$pvc_ref" "$pv_uid" "$pvc_uid" "$csi_driver" "$volume_handle" "$longhorn_uid" ||
         ! retained_purge_longhorn_is_detached "$volume_handle" "$longhorn_uid";
     }; then
-      echo "Error: cleanup of PV ${pv} with reclaimPolicy ${reclaim_policy} requires exact confirmed-purge authorization and a verified detached Longhorn backend; retaining its cleanup ledger for retry or manual storage removal." >&2
+      report_storage_cleanup_refusal "Error: cleanup of PV ${pv} with reclaimPolicy ${reclaim_policy} requires exact confirmed-purge authorization and a verified detached Longhorn backend; retaining its cleanup ledger for retry or manual storage removal."
       rc=1
       continue
     fi
@@ -12943,7 +12959,7 @@ cleanup_recorded_local_path_data() {
     fi
   fi
   if ! delete_recorded_pv_cleanup_targets pv_rows "$label" exact_rows; then
-    echo "Error: cleanup ledger still has unresolved PV or backend-volume data; it will be retained for retry." >&2
+    report_storage_cleanup_refusal "Error: cleanup ledger still has unresolved PV or backend-volume data; it will be retained for retry."
     return 1
   fi
   clear_local_path_cleanup_ledgers
@@ -13058,7 +13074,7 @@ delete_pvc_rows_and_backing_volumes() {
         append_unique_item "$ns"$'\t'"$pvc_name"$'\t'"$expected_pvc_uid" unresolved_local_pvc_rows
         unresolved_local_rc=1
       else
-        echo "Error: exact local-path safety checks failed for PVC ${ns}/${pvc_name}; leaving that PVC intact." >&2
+        report_storage_cleanup_refusal "Error: exact local-path safety checks failed for PVC ${ns}/${pvc_name}; leaving that PVC intact."
         hard_inventory_rc=1
         continue
       fi
@@ -13147,7 +13163,7 @@ delete_pvc_rows_and_backing_volumes() {
     cleanup_rc=1
   fi
   if (( hard_inventory_rc != 0 )); then
-    echo "Error: one or more PVCs were retained because their backing storage could not be safely inventoried." >&2
+    report_storage_cleanup_refusal "Error: one or more PVCs were retained because their backing storage could not be safely inventoried."
   fi
   if (( unresolved_local_rc != 0 )); then
     echo "Warning: one or more unmounted PVC objects were force-deleted, but their unverified local-path storage records remain for manual reconciliation." >&2
@@ -19638,6 +19654,8 @@ run_upgrade() {
       return 1
     fi
   done
+  image="$(pin_shipped_validator_image "$image")"
+  ton_image="$(pin_shipped_validator_image "$ton_image")"
   if ! [[ "$KUBETON_UPGRADE_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: invalid KUBETON_UPGRADE_TIMEOUT_SECONDS '${KUBETON_UPGRADE_TIMEOUT_SECONDS}'." >&2
     return 1
@@ -20410,7 +20428,7 @@ else:
  volumes.append({"name":"bundle","emptyDir":{"medium":"Memory"}}); mounts.append({"name":"bundle","mountPath":"/bundle"})
 container={"name":"restore","image":image,"command":["sh","-c","sleep 86400"],"env":agent.get("env",[]),"envFrom":agent.get("envFrom",[]),"volumeMounts":mounts}
 if stage=="stage": container.update(resources=main.get("resources",{}),ports=main.get("ports",[]))
-p={"restartPolicy":"Never","nodeSelector":spec.get("nodeSelector",{}),"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchFields":[{"key":"metadata.name","operator":"In","values":[node]}]}]}}},"containers":[container],"volumes":volumes}
+p={"restartPolicy":"Never","automountServiceAccountToken":False,"nodeSelector":spec.get("nodeSelector",{}),"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchFields":[{"key":"metadata.name","operator":"In","values":[node]}]}]}}},"containers":[container],"volumes":volumes}
 for field in ("serviceAccountName", "imagePullSecrets", "securityContext", "tolerations"):
  if field in spec: p[field]=spec[field]
 print(json.dumps({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":s["metadata"]["namespace"]},"spec":p}))
@@ -22243,6 +22261,16 @@ cleanup_victoria_metrics_resources() {
   return "$rc"
 }
 
+report_storage_cleanup_refusal() {
+  # Uninstall can encounter the same storage on multiple passes. Its final
+  # verification lists leftovers, so consolidate these messages for that run.
+  if [[ -v uninstall_storage_deferred ]]; then
+    uninstall_storage_deferred=true
+  else
+    printf '%s\n' "$1" >&2
+  fi
+}
+
 run_uninstall_step() {
   local failures_name="$1"
   local description="$2"
@@ -22675,6 +22703,10 @@ run_uninstall_core() {
 
   cleanup_kubectl_debug_pods "uninstall" || true
 
+  if [[ "${uninstall_storage_deferred:-false}" == true ]]; then
+    echo "Warning: some storage cleanup was deferred by safety checks. See the leftover check for any remaining PVCs and cleanup ledgers." >&2
+  fi
+
   if ! verify_uninstall_leftovers; then
     if [[ ${#uninstall_failures[@]} -gt 0 ]]; then
       echo "Uninstall steps that reported errors before the leftover check:" >&2
@@ -22700,6 +22732,7 @@ run_uninstall_core() {
 }
 
 run_uninstall() {
+  local uninstall_storage_deferred=false
   require_bin helm
   require_bin kubectl
   confirm_or_exit "WARNING: This will stop/delete TON pods and PVCs, purge known backing storage, remove kubeton-managed observability/VictoriaLogs/wallet/debug resources, uninstall operator, uninstall Longhorn release ${LONGHORN_RELEASE_NAME}, uninstall Vault release ${VAULT_RELEASE_NAME}, and delete StorageClass ${ENCRYPTED_SC_NAME}. TonNode CRD is kept. kubeton will continue cleanup after step errors and report any leftovers to rerun uninstall for. Continue?"

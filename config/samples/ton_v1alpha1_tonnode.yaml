@@ -6,8 +6,8 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: tonnode
 spec:
-  image: ghcr.io/neodix42/mytonctrl:v1.0.0
-  tonImage: ghcr.io/ton-blockchain/ton:v2026.08-amd64
+  image: ghcr.io/neodix42/mytonctrl:v1.0.0@sha256:c8095e8d2e0256271430d4927c83e1587e71befcb7247bb8bf3e1ca7aa9e5402
+  tonImage: ghcr.io/ton-blockchain/ton:v2026.08-amd64@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929
   args: ["-m", "liteserver", "-n", "mainnet", "-d"]
   replicas: 3
   storage:

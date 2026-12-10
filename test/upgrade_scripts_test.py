@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run release helpers against isolated copies; never install or publish anything."""
 
+import os
 from pathlib import Path
 import re
 import shutil
@@ -30,6 +31,7 @@ IMAGE_HELPERS = (
     ("upgrade-mytonctrl-only.sh", "image", "ghcr.io/neodix42/mytonctrl", "v9.8.7-rc.1"),
     ("upgrade-ton-image-only.sh", "tonImage", "ghcr.io/ton-blockchain/ton", "v2027.01-amd64"),
 )
+DIGEST = "sha256:" + "a" * 64
 
 
 class UpgradeScriptsTest(unittest.TestCase):
@@ -38,6 +40,11 @@ class UpgradeScriptsTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "repository with spaces"
         self.root.mkdir()
+        self.bin = Path(self.temp.name) / "bin"
+        self.bin.mkdir()
+        docker = self.bin / "docker"
+        docker.write_text(f"#!/usr/bin/env bash\nprintf '%s' '{DIGEST}'\n")
+        docker.chmod(0o755)
         for name in FILES:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -56,6 +63,7 @@ class UpgradeScriptsTest(unittest.TestCase):
         # Call from outside the copied repository to exercise script-relative paths.
         result = subprocess.run(
             ["bash", str(self.root / script), *args], cwd=self.temp.name,
+            env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"},
             capture_output=True, text=True, timeout=15,
         )
         if success:
@@ -183,11 +191,11 @@ cd ton-k8s-operator-0.3.4-rc.1
                 untouched_images = {name: self.ton_field(name, other) for name in (VALUES, TON_VALUES)}
                 self.run_helper(script, tag)
                 for name in (VALUES, TON_VALUES):
-                    self.assertEqual(self.ton_field(name, field), f"{repository}:{tag}")
+                    self.assertEqual(self.ton_field(name, field), f"{repository}:{tag}@{DIGEST}")
                     self.assertEqual(self.ton_field(name, other), untouched_images[name])
                 after = self.snapshot()
                 self.assertEqual({name for name in before if before[name] != after[name]}, {VALUES, TON_VALUES})
-                self.run_helper(script, tag)
+                self.run_helper(script, f"{tag}@{DIGEST}")
                 self.assertEqual(self.snapshot(), after)
 
     def test_image_helpers_accept_quotes_and_preserve_comments_and_other_sections(self):
@@ -195,14 +203,15 @@ cd ton-k8s-operator-0.3.4-rc.1
             with self.subTest(script=script):
                 for name, quote in ((VALUES, '"'), (TON_VALUES, "'")):
                     current = self.ton_field(name, field)
+                    existing = current if name == VALUES else f"{repository}@{DIGEST}"
                     content = self.read(name).replace(
-                        f"  {field}: {current}\n", f"  {field}: {quote}{current}{quote} # keep this comment\n", 1)
+                        f"  {field}: {current}\n", f"  {field}: {quote}{existing}{quote} # keep this comment\n", 1)
                     content += f"\nunrelated:\n  {field}: {repository}:do-not-change\n"
                     self.write(name, content)
-                self.run_helper(script, tag)
+                self.run_helper(script, f"{tag}@{DIGEST}")
                 for name in (VALUES, TON_VALUES):
                     value = self.ton_field(name, field)
-                    self.assertIn(f"{repository}:{tag}", value)
+                    self.assertIn(f"{repository}:{tag}@{DIGEST}", value)
                     self.assertIn("# keep this comment", value)
                     self.assertIn(f"unrelated:\n  {field}: {repository}:do-not-change\n", self.read(name))
 
@@ -220,6 +229,15 @@ cd ton-k8s-operator-0.3.4-rc.1
                     self.assertIn("tonnode-values.yaml", result.stderr)
                     self.assertEqual(self.snapshot(), before)
         self.write(TON_VALUES, original)
+
+    def test_invalid_registry_digest_leaves_values_unchanged(self):
+        (self.bin / "docker").write_text("#!/usr/bin/env bash\nprintf 'not-a-digest'\n")
+        for script, _, _, tag in IMAGE_HELPERS:
+            with self.subTest(script=script):
+                before = self.snapshot()
+                result = self.run_helper(script, tag, success=False)
+                self.assertIn("could not resolve the OCI manifest digest", result.stderr)
+                self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":
