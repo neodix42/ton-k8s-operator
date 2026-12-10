@@ -15678,6 +15678,252 @@ delete_ton_pvcs_for_statefulsets() {
   return "$cleanup_rc"
 }
 
+native_local_pv_reset_fields() {
+  python3 -c '
+import hashlib
+import json
+import posixpath
+import re
+import sys
+
+name, configured_root = sys.argv[1:]
+volumes = json.load(sys.stdin)["items"]
+pv = next((volume for volume in volumes if volume["metadata"]["name"] == name), None)
+if pv is None:
+    sys.exit(f"Error: native local PV {name} disappeared during reset.")
+identity = "ton-k8s-operator.neodix42.io/native-local-pv"
+metadata, spec = pv["metadata"], pv["spec"]
+labels, annotations = metadata.get("labels", {}), metadata.get("annotations", {})
+node = annotations.get(identity + "-node", "")
+root = posixpath.normpath("/" + configured_root.lstrip("/"))
+path = spec.get("local", {}).get("path", "")
+claim = spec.get("claimRef", {})
+uid = claim.get("uid", "")
+marker = annotations.get(identity + "-reset", "")
+terms = spec.get("nodeAffinity", {}).get("required", {}).get("nodeSelectorTerms", [])
+digest = hashlib.sha256(f"local-path/{node}".encode()).hexdigest()[:12]
+node_part = node.replace(".", "-")[:15].rstrip("-")
+prefix = f"kubeton-local-path-{node_part}-{digest}"
+names = {f"{prefix}-{slot}" for slot in ("ton-work", "ton-src", "mytoncore", "mytonctrl")}
+fields = (metadata.get("uid", ""), metadata.get("resourceVersion", ""), uid,
+          claim.get("namespace", ""), claim.get("name", ""), node)
+if (labels.get("app.kubernetes.io/managed-by") != "kubeton" or labels.get(identity) != "true"
+        or name not in names or not configured_root.startswith("/") or ".." in configured_root.split("/")
+        or root == "/" or path != posixpath.join(root, name)
+        or re.search(r"[\x00-\x1f\x7f]", path)
+        or spec.get("storageClassName") != "local-path" or spec.get("hostPath")
+        or spec.get("persistentVolumeReclaimPolicy") != "Retain" or metadata.get("deletionTimestamp")
+        or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", field) for field in fields)
+        or (marker and not re.fullmatch(re.escape(uid) + r"/[a-z0-9][a-z0-9-]{0,62}", marker))
+        or len(terms) != 1 or set(terms[0]) != {"matchExpressions"}
+        or len(terms[0]["matchExpressions"]) != 1):
+    sys.exit(f"Error: PV {name} does not match the native local-path storage plan.")
+expression = terms[0]["matchExpressions"][0]
+values = expression.get("values", [])
+if (expression.get("key") != "kubernetes.io/hostname" or expression.get("operator") != "In"
+        or len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", values[0])):
+    sys.exit(f"Error: PV {name} does not have a single native local-path hostname.")
+for other in volumes:
+    other_name = other["metadata"]["name"]
+    if other_name == name:
+        continue
+    for source in ("hostPath", "local"):
+        other_path = other["spec"].get(source, {}).get("path", "")
+        if not other_path.startswith("/"):
+            continue
+        normalized = posixpath.normpath("/" + other_path.lstrip("/"))
+        if posixpath.commonpath((normalized, path)) in (normalized, path):
+            sys.exit(f"Error: path for native local PV {name} overlaps PV {other_name}.")
+print("\t".join((*fields, values[0], path, pv.get("status", {}).get("phase", "unknown"), marker)))
+' "$1" "${KUBETON_NATIVE_LOCAL_PV_ROOT:-/var/lib/kubeton/local-pv}"
+}
+
+scrub_native_local_pv() {
+  local pv="$1" pv_uid="$2" claim_uid="$3" node="$4" path="$5" ns="$6"
+  local job status timeout
+  job="$(python3 -c 'import hashlib, sys; print("kubeton-local-reset-" + hashlib.sha256(sys.argv[1].encode()).hexdigest()[:24])' "$pv_uid/$claim_uid")" || return 1
+  timeout="${KUBETON_LOCAL_PATH_CLEANUP_TIMEOUT_SECONDS:-180}"
+  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || timeout=180
+
+  # All retries for one claim lifetime share the same Job. Keep successful
+  # Jobs long enough for concurrent starts to observe the completed scrub.
+  status="$(kubectl -n "$ns" get job "$job" --ignore-not-found \
+    -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}')" || return 1
+  if [[ " $status " == *" Failed "* ]]; then
+    kubectl -n "$ns" delete job "$job" --ignore-not-found --cascade=foreground --timeout=60s || return 1
+  fi
+  echo "[start] Clearing stale data on native local PV ${pv} (${node}) ..."
+  cat <<EOF | kubectl -n "$ns" apply -f - >/dev/null || return 1
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${job}
+  labels:
+    app.kubernetes.io/name: kubeton-native-local-pv-reset
+    app.kubernetes.io/managed-by: kubeton
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: ${timeout}
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      automountServiceAccountToken: false
+      nodeName: $(yaml_quote "$node")
+      restartPolicy: Never
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: cleanup
+          image: ${KUBETON_LOCAL_PATH_CLEANUP_IMAGE}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              target="/host\$1"
+              if [ ! -d "\$target" ] || [ "\$(readlink -f -- "\$target")" != "\$target" ]; then
+                echo "Expected a real directory at \$target" >&2
+                exit 1
+              fi
+              cd "\$target"
+              [ "\$(pwd -P)" = "\$target" ]
+              # Refuse mount points and submounts, including same-device bind mounts.
+              TARGET="\$target" awk '
+                BEGIN {
+                  path = ENVIRON["TARGET"]
+                  for (i = 1; i <= length(path); i++) {
+                    c = substr(path, i, 1)
+                    target = target (c == " " ? sprintf("%c040", 92) : (c == sprintf("%c", 92) ? sprintf("%c134", 92) : c))
+                  }
+                }
+                \$5 == target || index(\$5, target "/") == 1 { exit 1 }
+              ' /proc/self/mountinfo || { echo "Cannot safely clear mounted path \$target" >&2; exit 1; }
+              find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+              remaining=\$(find . -mindepth 1 -maxdepth 1 -print -quit)
+              [ -z "\$remaining" ]
+            - cleanup
+            - $(yaml_quote "$path")
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+      volumes:
+        - name: host-root
+          hostPath:
+            path: /
+            type: Directory
+EOF
+  if ! kubectl -n "$ns" wait --for=condition=Complete "job/$job" --timeout="$((timeout + 15))s"; then
+    kubectl -n "$ns" logs "job/$job" >&2 || true
+    return 1
+  fi
+}
+
+recycle_native_local_pv() {
+  local pv="$1" ns="$2" pvc="$3"
+  local object fields pv_uid version claim_uid claim_ns claim_name node hostname path phase marker
+  local pvc_json patch reset_record live_fields live_pv_uid live_claim_uid live_ns live_pvc live_node live_hostname live_path
+  local marker_path='/metadata/annotations/ton-k8s-operator.neodix42.io~1native-local-pv-reset'
+
+  if ! is_true "$KUBETON_LOCAL_PATH_CLEANUP"; then
+    echo "Error: native local PV ${pv} requires local-path cleanup before it can be reused." >&2
+    return 1
+  fi
+  object="$(kubectl get pv -o json)" || return 1
+  fields="$(native_local_pv_reset_fields "$pv" <<<"$object")" || return 1
+  IFS=$'\t' read -r pv_uid version claim_uid claim_ns claim_name node hostname path phase marker <<<"$fields"
+  reset_record="$marker"
+  if [[ "$claim_ns" != "$ns" || "$claim_name" != "$pvc" ||
+        "$(storage_class_provisioner local-path)" != kubernetes.io/no-provisioner ||
+        "$(resolve_node_name_for_hostname_value "$hostname")" != "$node" ]]; then
+    echo "Error: claim, StorageClass or node ownership changed for native local PV ${pv}." >&2
+    return 1
+  fi
+  verify_no_pod_references_for_pvc "$ns" "$pvc" || return 1
+  pvc_json="$(kubectl -n "$ns" get pvc "$pvc" --ignore-not-found -o json)" || return 1
+  if [[ -n "$pvc_json" ]]; then
+    if ! python3 -c '
+import json, sys
+pvc = json.load(sys.stdin)
+sys.exit(pvc["metadata"]["uid"] != sys.argv[1] or pvc["spec"].get("volumeName") != sys.argv[2])
+' "$claim_uid" "$pv" <<<"$pvc_json" || ! pvc_has_kubeton_attribution "$ns" "$pvc"; then
+      echo "Error: refusing to reset PV ${pv}: PVC ${ns}/${pvc} no longer matches the stale claim." >&2
+      return 1
+    fi
+    if [[ -z "$marker" ]]; then
+      # Record the intent before deleting the PVC. Retain keeps the original
+      # claimRef and the cleanup Job namespace available across retries.
+      local job_namespace
+      job_namespace="$(local_path_cleanup_namespace)" || return 1
+      reset_record="$claim_uid/$job_namespace"
+      patch="[{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"${version}\"},{\"op\":\"add\",\"path\":\"${marker_path}\",\"value\":\"${reset_record}\"}]"
+      kubectl patch pv "$pv" --type=json -p "$patch" >/dev/null || return 1
+    fi
+    printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s"}}' "$claim_uid" \
+      | kubectl delete --raw "/api/v1/namespaces/${ns}/persistentvolumeclaims/${pvc}" -f - >/dev/null || return 1
+    wait_pvc_gone "$ns" "$pvc" 120 || return 1
+  elif [[ -z "$marker" ]]; then
+    echo "Error: native local PV ${pv} has a missing claim and no recorded reset." >&2
+    return 1
+  fi
+
+  kubectl wait --for=jsonpath='{.status.phase}'=Released "pv/$pv" --timeout=120s || return 1
+  object="$(kubectl get pv -o json)" || return 1
+  live_fields="$(native_local_pv_reset_fields "$pv" <<<"$object")" || return 1
+  IFS=$'\t' read -r live_pv_uid version live_claim_uid live_ns live_pvc live_node live_hostname live_path phase marker <<<"$live_fields"
+  if [[ "$live_pv_uid" != "$pv_uid" || "$live_claim_uid" != "$claim_uid" || "$marker" != "$reset_record" ||
+        "$live_ns" != "$ns" || "$live_pvc" != "$pvc" || "$phase" != Released ||
+        "$live_node" != "$node" || "$live_hostname" != "$hostname" || "$live_path" != "$path" ||
+        "$(resolve_node_name_for_hostname_value "$hostname")" != "$node" ]]; then
+    echo "Error: native local PV ${pv} changed before its stale data could be cleared." >&2
+    return 1
+  fi
+  pvc_json="$(kubectl -n "$ns" get pvc "$pvc" --ignore-not-found -o json)" || return 1
+  if [[ -n "$pvc_json" ]]; then
+    echo "Error: PVC ${ns}/${pvc} exists again; refusing to reset PV ${pv}." >&2
+    return 1
+  fi
+  verify_no_pod_references_for_pvc "$ns" "$pvc" || return 1
+  scrub_native_local_pv "$pv" "$pv_uid" "$claim_uid" "$node" "$path" "${reset_record#*/}" || return 1
+
+  patch="[{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"${version}\"},{\"op\":\"remove\",\"path\":\"/spec/claimRef\"},{\"op\":\"remove\",\"path\":\"${marker_path}\"}]"
+  kubectl patch pv "$pv" --type=json -p "$patch" >/dev/null
+}
+
+recycle_stale_native_local_pvs() {
+  local -n stale_rows_ref="$1"
+  local identity='ton-k8s-operator.neodix42.io/native-local-pv'
+  local inventory eligible pv ns pvc marker row index matched
+
+  inventory="$(kubectl get pv -l "$identity=true" -o json)" || return 1
+  eligible="$(python3 -c '
+import json, sys
+for volume in json.load(sys.stdin)["items"]:
+    metadata = volume["metadata"]
+    claim = volume["spec"].get("claimRef", {})
+    marker = metadata.get("annotations", {}).get(sys.argv[1] + "-reset")
+    if claim.get("namespace") and claim.get("name"):
+        print(metadata["name"], claim["namespace"], claim["name"], "pending" if marker else "-", sep="\t")
+' "$identity" <<<"$inventory")" || return 1
+  while IFS=$'\t' read -r pv ns pvc marker; do
+    [[ -n "$pv" ]] || continue
+    row="$ns"$'\t'"$pvc"
+    matched=false
+    for index in "${!stale_rows_ref[@]}"; do
+      if [[ "${stale_rows_ref[index]}" == "$row" ]]; then
+        matched=true
+        unset 'stale_rows_ref[index]'
+        break
+      fi
+    done
+    # Resume resets recorded for previously selected stale claims even if
+    # their PVC or original values file is gone.
+    if [[ "$matched" == true || "$marker" == pending ]]; then
+      recycle_native_local_pv "$pv" "$ns" "$pvc" || return 1
+    fi
+  done <<<"$eligible"
+}
+
 ton_fleet_resources_exist() {
   local -a sts_rows=()
 
@@ -15705,6 +15951,10 @@ delete_stale_ton_pvcs_without_fleet() {
   collect_labeled_ton_pvc_rows candidate_rows
   collect_existing_kubeton_pvc_rows candidate_rows existing_rows "$label"
 
+  if [[ "$label" == start ]]; then
+    recycle_stale_native_local_pvs existing_rows || return 1
+  fi
+
   if [[ ${#existing_rows[@]} -eq 0 ]]; then
     if [[ "$label" == "uninstall" || "$label" == "drop" ]]; then
       cleanup_recorded_local_path_data "$label" || return 1
@@ -15723,7 +15973,7 @@ delete_stale_ton_pvcs_without_fleet() {
     echo "  - ${ns}/${pvc}"
   done
 
-  delete_ton_pvcs_for_statefulsets empty_sts_rows "$label"
+  delete_ton_pvcs_for_statefulsets empty_sts_rows "$label" || return 1
 
   candidate_rows=()
   existing_rows=()
@@ -19869,7 +20119,12 @@ run_start() {
   fi
 
   if (( restore_from_stop_metadata == 0 )); then
-    delete_stale_ton_pvcs_before_fresh_start
+    if ! delete_stale_ton_pvcs_before_fresh_start; then
+      if [[ -n "$ton_selector_values_file" ]]; then
+        rm -f "$ton_selector_values_file" >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
   fi
 
   # Stale-PVC reconciliation and CSI recovery can take long enough for node
