@@ -123,10 +123,53 @@ func TestRuntimePodSecurityContexts(t *testing.T) {
 			!reflect.DeepEqual(context.Capabilities.Add, capabilities) {
 			t.Errorf("%s has unexpected capabilities: %+v", container.Name, context.Capabilities)
 		}
+		if container.Name != tonContainerName && (ptr.Deref(context.RunAsUser, -1) != 0 || ptr.Deref(context.RunAsGroup, -1) != 0) {
+			t.Errorf("%s must select root independently of its image default: %+v", container.Name, context)
+		}
 		delete(wantCapabilities, container.Name)
 	}
 	if len(wantCapabilities) != 0 {
 		t.Errorf("missing containers: %v", wantCapabilities)
+	}
+}
+
+func TestKnownRootlessImageWithNoArtifactEnv(t *testing.T) {
+	for _, tag := range []string{"", ":dev"} {
+		node := &tonv1alpha1.TonNode{Spec: tonv1alpha1.TonNodeSpec{
+			Image:    myTonCtrlRepository + tag + "@sha256:" + verifiedRuntimeDigestD6C6D35,
+			TonImage: chartTonImage,
+		}}
+		if message := validateRuntimeSpec(node); message != "" {
+			t.Fatal(message)
+		}
+		pod := (&TonNodeReconciler{}).desiredPodTemplate(node, nil, corev1.EnvVar{}, nil).Spec
+		layout := pod.InitContainers[0]
+		if layout.Name != persistentLayoutInitName || ptr.Deref(layout.SecurityContext.RunAsUser, -1) != 0 {
+			t.Fatalf("layout init must be able to prepare the root-owned PVC: %+v", layout)
+		}
+		main := pod.Containers[0]
+		if ptr.Deref(main.SecurityContext.RunAsUser, -1) != validatorUID || pod.InitContainers[len(pod.InitContainers)-1].Name != runtimeOwnershipName {
+			t.Fatal("rootless main must run after ownership migration")
+		}
+		const chartArtifacts = "a5dc0bee2bd63b9c04ba876dd8aaf9f757a03b50258fd2194a955ca62dfb3a99"
+		for _, container := range []corev1.Container{pod.InitContainers[2], main} {
+			if envVarValueByName(container.Env, tonArtifactsDigestEnv) != chartArtifacts {
+				t.Errorf("%s must receive the reviewed artifact digest", container.Name)
+			}
+		}
+		node.Spec.TonImage = "example.test/ton@sha256:" + strings.Repeat("c", 64)
+		if message := validateRuntimeSpec(node); !strings.Contains(message, "no built-in artifact approval") {
+			t.Fatalf("custom TON image must need explicit approval: %q", message)
+		}
+		node.Spec.Env = []corev1.EnvVar{{Name: tonArtifactsDigestEnv, Value: strings.Repeat("d", 64)}}
+		if message := validateRuntimeSpec(node); message != "" {
+			t.Fatalf("explicit approval must allow a pinned custom TON provider: %s", message)
+		}
+		node.Spec.Image = "example.test/mytonctrl@sha256:" + verifiedRuntimeDigestD6C6D35
+		node.Spec.Env = nil
+		if verifiedRuntimeEnabled(node) {
+			t.Fatal("a different repository must not select the built-in runtime")
+		}
 	}
 }
 

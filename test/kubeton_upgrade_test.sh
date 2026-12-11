@@ -277,6 +277,32 @@ run_case success source
 assert_patch_fields true false
 
 verified_digest="$(printf 'a%.0s' {1..64})"
+new_case builtin-runtime-custom-ton
+FAKE_DESIRED_CTRL=ghcr.io/neodix42/mytonctrl:dev@sha256:027891336fa812a5853dcb64f4f82032aeaa6064d008aecabd36f528b8835f3a
+FAKE_DESIRED_TON="registry.example/ton@sha256:$verified_digest"
+sed -i "s|^  image:.*|  image: '$FAKE_DESIRED_CTRL'|; s|^  tonImage:.*|  tonImage: '$FAKE_DESIRED_TON'|" "$TON_VALUES_FILE"
+run_case failure source
+assert_contains 'requires an approved TON_ARTIFACTS_SHA256 for the custom TON image' "$FAKE_STATE/output"
+[[ ! -e "$FAKE_STATE/patch.json" ]] || fail 'built-in MyTonCtrl selected an unapproved custom TON image'
+assert_not_contains 'probe test-tonnode' "$FAKE_STATE/events"
+
+new_case builtin-runtime-custom-ton-approval
+FAKE_DESIRED_CTRL=ghcr.io/neodix42/mytonctrl:dev@sha256:027891336fa812a5853dcb64f4f82032aeaa6064d008aecabd36f528b8835f3a
+FAKE_DESIRED_TON="registry.example/ton@sha256:$verified_digest"
+FAKE_CURRENT_TON="$FAKE_DESIRED_TON"
+export FAKE_ARTIFACT_DIGEST="$verified_digest"
+sed -i "s|^  image:.*|  image: '$FAKE_DESIRED_CTRL'|; s|^  tonImage:.*|  tonImage: '$FAKE_DESIRED_TON'|" "$TON_VALUES_FILE"
+run_case success source
+assert_patch_fields true false
+
+new_case builtin-runtime-builtin-ton
+FAKE_CURRENT_CTRL=ghcr.io/neodix42/mytonctrl:dev@sha256:2963d207b8cf92adb28f5e9f7dbe2f288da916e86ed4ef43ad81b78c6d02c89e
+FAKE_DESIRED_CTRL=ghcr.io/neodix42/mytonctrl@sha256:027891336fa812a5853dcb64f4f82032aeaa6064d008aecabd36f528b8835f3a
+FAKE_DESIRED_TON=ghcr.io/ton-blockchain/ton:stable@sha256:68e9619e0d3ed849ab5b8653c945fd04554b955a3bbfd460d36bdb880a98ea52
+sed -i "s|^  image:.*|  image: '$FAKE_DESIRED_CTRL'|; s|^  tonImage:.*|  tonImage: '$FAKE_DESIRED_TON'|" "$TON_VALUES_FILE"
+run_case success source
+assert_patch_fields true true
+
 new_case verified-ton-image-change
 export FAKE_ARTIFACT_DIGEST="$verified_digest"
 run_case failure source

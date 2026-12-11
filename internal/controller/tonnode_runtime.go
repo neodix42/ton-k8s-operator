@@ -30,6 +30,11 @@ const (
 	rootlessRuntimeValue  = "true"
 	validatorUID          = int64(1000)
 
+	myTonCtrlRepository          = "ghcr.io/neodix42/mytonctrl"
+	tonImageRepository           = "ghcr.io/ton-blockchain/ton"
+	verifiedRuntimeDigestD6C6D35 = "027891336fa812a5853dcb64f4f82032aeaa6064d008aecabd36f528b8835f3a"
+	verifiedRuntimeDigestDC7F91E = "2963d207b8cf92adb28f5e9f7dbe2f288da916e86ed4ef43ad81b78c6d02c89e"
+
 	// Keep the old claims attached so existing StatefulSets do not require an
 	// immutable claim-template change. The new runtime creates compatibility
 	// symlinks itself, so those claims must not cover its image paths.
@@ -113,11 +118,42 @@ func verifiedRuntimeEnabled(node *tonv1alpha1.TonNode) bool {
 			return true
 		}
 	}
-	return false
+	return knownVerifiedRuntimeImage(desiredImage(node))
 }
 
 func verifiedRuntimeArtifactDigest(node *tonv1alpha1.TonNode) string {
-	return strings.TrimPrefix(envVarValueByName(node.Spec.Env, tonArtifactsDigestEnv), "sha256:")
+	for _, env := range node.Spec.Env {
+		if env.Name == tonArtifactsDigestEnv {
+			return strings.TrimPrefix(strings.TrimSpace(env.Value), "sha256:")
+		}
+	}
+	// These were verified independently from the exact official AMD64 OCI
+	// images. The exporter must match this approval, not supply its own.
+	switch pinnedRepositoryDigest(desiredTonImage(node), tonImageRepository) {
+	case pinnedRepositoryDigest(defaultTonImage, tonImageRepository):
+		return "799ca48d534b46eba22db648fd160607248fda5195411ba4f4e42b3977035db6"
+	case pinnedRepositoryDigest(chartTonImage, tonImageRepository):
+		return "a5dc0bee2bd63b9c04ba876dd8aaf9f757a03b50258fd2194a955ca62dfb3a99"
+	case "68e9619e0d3ed849ab5b8653c945fd04554b955a3bbfd460d36bdb880a98ea52":
+		return "440afb327310789a7adf4a2a5f4ff0e81bad72609f48668e43732d7a84643106"
+	}
+	return ""
+}
+
+func knownVerifiedRuntimeImage(image string) bool {
+	switch pinnedRepositoryDigest(image, myTonCtrlRepository) {
+	case verifiedRuntimeDigestD6C6D35, verifiedRuntimeDigestDC7F91E:
+		return true
+	}
+	return false
+}
+
+func pinnedRepositoryDigest(image, repository string) string {
+	name, digest, found := strings.Cut(image, "@sha256:")
+	if found && (name == repository || strings.HasPrefix(name, repository+":")) {
+		return digest
+	}
+	return ""
 }
 
 func verifiedTonArtifactEnv(node *tonv1alpha1.TonNode) []corev1.EnvVar {
@@ -154,7 +190,7 @@ func desiredTonExporterInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Contai
 		ImagePullPolicy:          desiredImagePullPolicy(tonNode),
 		Command:                  []string{"/bin/sh", "-ec", tonExporterScript},
 		Resources:                desiredKeyAgentResources(tonNode),
-		SecurityContext:          runtimeContainerSecurity(),
+		SecurityContext:          runtimeRootHelperSecurity(),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: tonExporterVolume, MountPath: "/scripts"},
@@ -175,7 +211,7 @@ func desiredTonBinariesInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Contai
 		Command:                  []string{"/bin/sh", "/scripts/export-ton.sh"},
 		Env:                      artifactEnv,
 		Resources:                desiredKeyAgentResources(tonNode),
-		SecurityContext:          runtimeContainerSecurity(),
+		SecurityContext:          runtimeRootHelperSecurity(),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: tonExporterVolume, MountPath: "/scripts", ReadOnly: true},
@@ -192,6 +228,15 @@ func runtimeContainerSecurity(capabilities ...corev1.Capability) *corev1.Securit
 			Add:  capabilities,
 		},
 	}
+}
+
+func runtimeRootHelperSecurity(capabilities ...corev1.Capability) *corev1.SecurityContext {
+	// These helpers prepare mounts and recover keys with scoped capabilities.
+	// Their permissions are independent of the image's default runtime user.
+	context := runtimeContainerSecurity(capabilities...)
+	context.RunAsUser = ptr.To[int64](0)
+	context.RunAsGroup = ptr.To[int64](0)
+	return context
 }
 
 func desiredRuntimeContainerSecurity(tonNode *tonv1alpha1.TonNode) *corev1.SecurityContext {
@@ -235,7 +280,7 @@ func desiredRuntimeOwnershipInitContainer(node *tonv1alpha1.TonNode) corev1.Cont
 		ImagePullPolicy:          desiredImagePullPolicy(node),
 		Command:                  []string{"/bin/sh", "-ec", script},
 		Resources:                desiredKeyAgentResources(node),
-		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
+		SecurityContext:          runtimeRootHelperSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts:             mounts,
 	}
@@ -243,20 +288,14 @@ func desiredRuntimeOwnershipInitContainer(node *tonv1alpha1.TonNode) corev1.Cont
 
 func configureVerifiedRuntimeHelpers(node *tonv1alpha1.TonNode, pod *corev1.PodSpec) {
 	pod.InitContainers = append(pod.InitContainers, desiredRuntimeOwnershipInitContainer(node))
-	// These one-purpose init containers previously inherited UID 0 from the
-	// image. The new controller image defaults to UID 1000.
 	for i := range pod.InitContainers {
 		init := &pod.InitContainers[i]
-		init.SecurityContext.RunAsUser = ptr.To[int64](0)
-		init.SecurityContext.RunAsGroup = ptr.To[int64](0)
 		if init.Name == restoreBootstrapName {
 			init.VolumeMounts = append(init.VolumeMounts, corev1.VolumeMount{Name: keyBundleClaim, MountPath: keyBundleMountPath})
 		}
 	}
 	if keyManagementEnabled(node) {
 		backup := &pod.Containers[1]
-		backup.SecurityContext.RunAsUser = ptr.To[int64](0)
-		backup.SecurityContext.RunAsGroup = ptr.To[int64](0)
 		backup.Env = append(backup.Env, corev1.EnvVar{Name: rootlessRuntimeEnv, Value: rootlessRuntimeValue})
 	}
 }
@@ -303,7 +342,7 @@ func desiredRestoreNodeBootstrapInitContainer(main corev1.Container) corev1.Cont
 		Env:                      source.Env,
 		EnvFrom:                  source.EnvFrom,
 		Resources:                source.Resources,
-		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
+		SecurityContext:          runtimeRootHelperSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		VolumeMounts:             source.VolumeMounts,
 	}
 }
@@ -342,7 +381,7 @@ func validateVerifiedRuntime(node *tonv1alpha1.TonNode) string {
 			}
 		}
 	}
-	if count != 1 || !sha256DigestPattern.MatchString(verifiedRuntimeArtifactDigest(node)) {
+	if count > 1 || (count == 1 && !sha256DigestPattern.MatchString(verifiedRuntimeArtifactDigest(node))) {
 		return "spec.env must define TON_ARTIFACTS_SHA256 once with a lowercase SHA-256 digest"
 	}
 	image := desiredImage(node)
@@ -351,6 +390,9 @@ func validateVerifiedRuntime(node *tonv1alpha1.TonNode) string {
 	}
 	if !isSHA256PinnedImage(desiredTonImage(node)) {
 		return "TON_ARTIFACTS_SHA256 requires spec.tonImage pinned by SHA-256 digest"
+	}
+	if count == 0 && verifiedRuntimeArtifactDigest(node) == "" {
+		return "no built-in artifact approval for spec.tonImage; set spec.env TON_ARTIFACTS_SHA256 to its reviewed digest"
 	}
 	return ""
 }

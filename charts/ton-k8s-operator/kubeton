@@ -20166,6 +20166,26 @@ ton_upgrade_tonnode_row() {
     -o go-template='{{.spec.image}}{{"\x1f"}}{{.spec.tonImage}}{{"\x1f"}}{{.spec.replicas}}{{"\x1f"}}{{.metadata.resourceVersion}}{{"\x1f"}}{{range .spec.env}}{{if eq .name "TON_ARTIFACTS_SHA256"}}{{if and .value (not .valueFrom)}}{{.value}}{{else}}!{{end}}{{end}}{{end}}'
 }
 
+ton_upgrade_requires_artifact_approval() {
+  local controller_ref="${1%@*}" ton_ref="${2%@*}"
+
+  # Match the immutable image pins approved by the operator. An optional
+  # tag only identifies the same pinned manifest to the reader.
+  case "${controller_ref%:*}@${1##*@}" in
+    ghcr.io/neodix42/mytonctrl@sha256:027891336fa812a5853dcb64f4f82032aeaa6064d008aecabd36f528b8835f3a|\
+    ghcr.io/neodix42/mytonctrl@sha256:2963d207b8cf92adb28f5e9f7dbe2f288da916e86ed4ef43ad81b78c6d02c89e)
+      ;;
+    *) return 1 ;;
+  esac
+  case "${ton_ref%:*}@${2##*@}" in
+    ghcr.io/ton-blockchain/ton@sha256:acaada666bdddcfa9689a000d9d96f5a05ff6bbf0e6324f9f08cfccda50a1929|\
+    ghcr.io/ton-blockchain/ton@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134|\
+    ghcr.io/ton-blockchain/ton@sha256:68e9619e0d3ed849ab5b8653c945fd04554b955a3bbfd460d36bdb880a98ea52)
+      return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 ton_upgrade_statefulset_row() {
   local ns="$1" name="$2"
   run_with_timeout "$STATUS_EXEC_TIMEOUT" kubectl -n "$ns" get statefulset "$name" \
@@ -20323,6 +20343,10 @@ run_upgrade() {
   current_artifact_digest="${current_artifact_digest#sha256:}"
   if [[ -n "$current_artifact_digest" && "$(pin_shipped_validator_image "$current_ton")" != "$ton_image" ]]; then
     echo "Error: verified TON image upgrades require applying the reviewed tonNode.tonImage and TON_ARTIFACTS_SHA256 together with the chart values." >&2
+    return 1
+  fi
+  if [[ -z "$current_artifact_digest" ]] && ton_upgrade_requires_artifact_approval "$image" "$ton_image"; then
+    echo "Error: this MyTonCtrl image requires an approved TON_ARTIFACTS_SHA256 for the custom TON image. Apply the reviewed tonNode.tonImage and TON_ARTIFACTS_SHA256 together with the chart values." >&2
     return 1
   fi
   row="$(ton_upgrade_statefulset_row "$ns" "$name")" || return 1

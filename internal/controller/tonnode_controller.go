@@ -813,7 +813,7 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 			Image:                    "busybox:1.36",
 			ImagePullPolicy:          corev1.PullIfNotPresent,
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-			SecurityContext:          runtimeContainerSecurity("DAC_OVERRIDE"),
+			SecurityContext:          runtimeRootHelperSecurity("DAC_OVERRIDE"),
 			Command: []string{
 				"sh",
 				"-c",
@@ -1194,7 +1194,7 @@ func desiredPersistentLayoutInitContainer(tonNode *tonv1alpha1.TonNode) corev1.C
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		Command:                  []string{"sh", "-ec", persistentLayoutScript},
 		Resources:                desiredKeyAgentResources(tonNode),
-		SecurityContext:          runtimeContainerSecurity("DAC_OVERRIDE"),
+		SecurityContext:          runtimeRootHelperSecurity("DAC_OVERRIDE"),
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: tonWorkClaimName, MountPath: "/mnt/ton-work"},
 			{Name: tonSourceClaim, MountPath: "/mnt/ton-src"},
@@ -1224,7 +1224,7 @@ func desiredKeyRestoreInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Contain
 		Env:                      desiredKeyAgentEnv(tonNode),
 		EnvFrom:                  desiredKeyAgentEnvFrom(tonNode),
 		Resources:                desiredKeyAgentResources(tonNode),
-		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
+		SecurityContext:          runtimeRootHelperSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		VolumeMounts: append(desiredKeyAgentVolumeMounts(),
 			corev1.VolumeMount{Name: tonWorkClaimName, MountPath: "/mnt/ton-work"}),
 	}
@@ -1240,7 +1240,7 @@ func desiredKeyBackupSidecar(tonNode *tonv1alpha1.TonNode) corev1.Container {
 		Env:                      desiredKeyAgentEnv(tonNode),
 		EnvFrom:                  desiredKeyAgentEnvFrom(tonNode),
 		Resources:                desiredKeyAgentResources(tonNode),
-		SecurityContext:          runtimeContainerSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
+		SecurityContext:          runtimeRootHelperSecurity("CHOWN", "DAC_OVERRIDE", "FOWNER"),
 		VolumeMounts:             desiredKeyAgentVolumeMounts(),
 		Lifecycle: &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{
 			Exec: &corev1.ExecAction{Command: []string{"sh", "-ec", keyBundlePublicationScript + keyMemoryGuardScript + keyBackupFunctionsScript + `

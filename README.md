@@ -9,8 +9,8 @@ Download a pinned release bundle to your administration machine for your
 existing production Kubernetes cluster:
 
 ```bash
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.31/install.sh" | bash
-cd ./ton-k8s-operator-0.5.31
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.32/install.sh" | bash
+cd ./ton-k8s-operator-0.5.32
 ./kubeton
 ```
 
@@ -34,21 +34,23 @@ The `stage-ton-exporter` init container takes the exporter script from the MyTon
 
 ### Unprivileged MyTonCtrl with verified TON artifacts
 
-For a MyTonCtrl build with the unprivileged entrypoint and artifact verification,
-set both image pins and add the literal `TON_ARTIFACTS_SHA256` entry to the
-existing `tonNode.env` list. This is the SHA-256 of the exported artifact
-manifests for the selected TON image and architecture. Review it independently
-before deploying. The exporter and MyTonCtrl both check this configured value.
+The operator recognizes MyTonCtrl builds `d6c6d35` and `dc7f91e` by their published
+OCI digests and automatically prepares them for UID/GID 1000. For these builds,
+it supplies an independently verified artifact digest for the pinned official
+AMD64 TON images from v2026.08, v2026.10 and v2026.11. Other compatible image pairs
+require both image pins and a literal `TON_ARTIFACTS_SHA256` entry in
+`tonNode.env`. This is the SHA-256 of the exported manifests for the selected
+TON image and architecture. The exporter and MyTonCtrl both check this value.
 
-For example, this pair uses the MyTonCtrl build from `dc7f91e` and the chart's
+For example, this pair uses the MyTonCtrl build from `d6c6d35` and the chart's
 official AMD64 TON image:
 
 ```yaml
 tonNode:
-  image: ghcr.io/neodix42/mytonctrl:dev@sha256:2963d207b8cf92adb28f5e9f7dbe2f288da916e86ed4ef43ad81b78c6d02c89e
+  image: ghcr.io/neodix42/mytonctrl:dev@sha256:027891336fa812a5853dcb64f4f82032aeaa6064d008aecabd36f528b8835f3a
   tonImage: ghcr.io/ton-blockchain/ton:v2026.10-amd64@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134
   env:
-    # Add this entry alongside the fleet's existing environment entries.
+    # Optional for this pair. A literal entry takes precedence over the built-in approval.
     - name: TON_ARTIFACTS_SHA256
       value: a5dc0bee2bd63b9c04ba876dd8aaf9f757a03b50258fd2194a955ca62dfb3a99
 ```
@@ -58,10 +60,9 @@ mounts for UID/GID 1000. MyTonCtrl then runs with all Linux capabilities dropped
 and privilege escalation disabled. The key helper retains access to the
 encrypted bundle and reports readiness when the bundle is available.
 
-Apply the image pins and approval in the same Helm values update. When replacing
-the verified TON image, update its artifact digest in that same operation.
-`kubeton upgrade` can change the MyTonCtrl image independently when the deployed
-TON image and approval stay the same.
+Apply custom image pins and their approval in the same Helm values update.
+`kubeton upgrade` can change images with built-in approvals and can change the
+MyTonCtrl pin independently while keeping an existing explicit TON approval.
 
 ## Managed resources
 
@@ -365,7 +366,7 @@ After installing the [prerequisites](#prerequisites), including **Helm 3**,
 download a pinned release bundle to the administration machine:
 
 ```bash
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.31/install.sh" | bash
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.32/install.sh" | bash
 ```
 
 The script:
@@ -386,7 +387,7 @@ The extracted chart already includes:
 Then follow:
 
 ```bash
-cd ./ton-k8s-operator-0.5.31
+cd ./ton-k8s-operator-0.5.32
 
 # review defaults
 ls -1 values.yaml operator-values.yaml tonnode-values.yaml kubeton
@@ -1926,8 +1927,8 @@ kubectl config current-context
 kubectl get nodes -o wide
 kubectl get storageclass
 
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.31/install.sh" | bash
-cd ton-k8s-operator-0.5.31
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.32/install.sh" | bash
+cd ton-k8s-operator-0.5.32
 ```
 
 Review `operator-values.yaml` and `tonnode-values.yaml` before installing.
@@ -2511,7 +2512,7 @@ Use the dedicated scripts to update the operator release or an individual runtim
 
 ```bash
 # A) Update the operator and chart versions
-./upgrade-ton-operator.sh 0.5.31
+./upgrade-ton-operator.sh 0.5.32
 
 # B) Update the MyTonCtrl image pin
 ./upgrade-mytonctrl-only.sh "v1.0.0@sha256:${MYTONCTRL_DIGEST}"
@@ -2553,7 +2554,7 @@ For an operator/chart release, commit and push the versioned changes:
 ```bash
 # commit + push to main
 git add .
-git commit -m "release: 0.5.31"
+git commit -m "release: 0.5.32"
 git push origin main
 ```
 
@@ -2572,8 +2573,8 @@ Cluster upgrade workflow:
 
 ```bash
 # fetch new release installer and chart
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.31/install.sh" | bash
-cd ./ton-k8s-operator-0.5.31
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.32/install.sh" | bash
+cd ./ton-k8s-operator-0.5.32
 
 # review values before upgrade
 cat operator-values.yaml
