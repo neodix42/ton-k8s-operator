@@ -116,7 +116,7 @@ func TestScaleUpPreservesExistingValidators(t *testing.T) {
 	// A placement-only update may have left an existing fleet on OnDelete.
 	// An old pod identity must roll out even when the TonNode spec is unchanged.
 	beforeHardening := reconcile()
-	beforeHardening.Spec.Template.Spec.ServiceAccountName = "default"
+	beforeHardening.Spec.Template.Spec.ServiceAccountName = defaultServiceAccountName
 	beforeHardening.Spec.Template.Spec.AutomountServiceAccountToken = nil
 	if err := reconciler.Update(ctx, beforeHardening); err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestScaleUpPreservesExistingValidators(t *testing.T) {
 		if hardened.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
 			t.Fatalf("reconcile %d did not roll validators onto the hardened identity", attempt)
 		}
-		if hardened.Spec.Template.Spec.ServiceAccountName == "" || hardened.Spec.Template.Spec.ServiceAccountName == "default" ||
+		if hardened.Spec.Template.Spec.ServiceAccountName == "" || hardened.Spec.Template.Spec.ServiceAccountName == defaultServiceAccountName ||
 			!ptr.Equal(hardened.Spec.Template.Spec.AutomountServiceAccountToken, ptr.To(false)) {
 			t.Fatal("hardened pod identity was not restored")
 		}

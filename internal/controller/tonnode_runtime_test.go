@@ -109,7 +109,7 @@ func TestRuntimePodSecurityContexts(t *testing.T) {
 		tonExporterInitName:      nil,
 		tonBinariesInitName:      nil,
 		"bootstrap-config":       {"DAC_OVERRIDE"},
-		"key-restore":            {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
+		keyRestoreContainerName:  {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
 		"key-backup":             {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
 		restoreBootstrapName:     {"CHOWN", "DAC_OVERRIDE", "FOWNER"},
 	}
@@ -189,7 +189,7 @@ func TestRuntimeRecoveryBootstrapFollowsIdentityAndConfig(t *testing.T) {
 				node.Spec.ConfigRef = &corev1.LocalObjectReference{Name: "node-config"}
 			}
 			pod := (&TonNodeReconciler{}).desiredPodTemplate(node, nil, corev1.EnvVar{}, nil).Spec
-			wantOrder := []string{persistentLayoutInitName, tonExporterInitName, tonBinariesInitName, "key-restore"}
+			wantOrder := []string{persistentLayoutInitName, tonExporterInitName, tonBinariesInitName, keyRestoreContainerName}
 			if withConfig {
 				wantOrder = append(wantOrder, "bootstrap-config")
 			}
