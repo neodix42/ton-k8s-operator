@@ -533,6 +533,32 @@ done
 
 (
   source "$kubeton"
+  TON_NAMESPACE=custom-ton
+  TON_VAULT_CREDS_SECRET=custom-vault-credentials
+  verify_vault_data_path_writable() { :; }
+  ensure_namespace() { [[ "$1" == custom-ton ]]; }
+  vault_exec() {
+    if [[ "$*" == *'vault token create'* ]]; then printf test-ton-token; fi
+  }
+  kubectl() {
+    case "$*" in
+      '-n custom-ton create secret generic custom-vault-credentials '*--from-literal=VAULT_TOKEN=test-ton-token*)
+        printf 'kind: Secret\n'
+        ;;
+      'label --local -f - app.kubernetes.io/managed-by=kubeton -o yaml')
+        cat
+        printf 'metadata:\n  labels:\n    app.kubernetes.io/managed-by: kubeton\n'
+        ;;
+      '-n custom-ton apply -f -') cat >"$test_dir/ton-vault-credentials.yaml" ;;
+      *) fail 'unexpected TON Vault credential command' ;;
+    esac
+  }
+  configure_vault_for_ton test-root-token
+  assert_contains 'app.kubernetes.io/managed-by: kubeton' "$test_dir/ton-vault-credentials.yaml"
+)
+
+(
+  source "$kubeton"
   require_bin() { :; }
   kubectl() { [[ "$*" != *'create secret'* ]] || fail 'created a Secret after RNG failure'; return 1; }
   openssl() { return 23; }

@@ -6,7 +6,7 @@ kubeton="$repo_root/charts/ton-k8s-operator/kubeton"
 test_dir="$(mktemp -d)"
 trap 'rm -rf "$test_dir"' EXIT
 
-for scenario in owned-all-namespaces owned-namespace prometheus-failure prometheus-discovery-empty vm-custom vm-failure vm-shared vm-invalid-state vm-inventory-denied vm-pvc vm-no-ledger vm-empty-namespace vm-shared-namespace vm-other-operator vm-policies vm-external-policy vm-external-state-cm vm-orphan-unknown vm-untracked-shared vm-untracked-other-operator wallet-custom sweep-failure; do
+for scenario in owned-all-namespaces owned-namespace prometheus-failure prometheus-discovery-empty vm-custom vm-failure vm-shared vm-invalid-state vm-inventory-denied vm-pvc vm-no-ledger vm-empty-namespace vm-shared-namespace vm-other-operator vm-policies vm-external-policy vm-external-state-cm vm-orphan-unknown vm-untracked-shared vm-untracked-other-operator vm-lease-failure wallet-custom sweep-failure; do
   log="$test_dir/$scenario.log"
   SCENARIO="$scenario" EVENT_LOG="$log" bash -c '
     source "$1"
@@ -36,7 +36,7 @@ for scenario in owned-all-namespaces owned-namespace prometheus-failure promethe
         *"api-resources"*)
           [[ "$SCENARIO" != sweep-failure ]] || return 1
           [[ "$SCENARIO" != prometheus-discovery-empty ]] || return 0
-          printf "deployments.apps\nreplicasets.apps\nstatefulsets.apps\npods\nservices\nconfigmaps\nsecrets\nserviceaccounts\nroles.rbac.authorization.k8s.io\nrolebindings.rbac.authorization.k8s.io\npersistentvolumeclaims\nnetworkpolicies.networking.k8s.io\nvmusers.operator.victoriametrics.com\nvmauths.operator.victoriametrics.com\nvmagents.operator.victoriametrics.com\nvmsingles.operator.victoriametrics.com\nvmservicescrapes.operator.victoriametrics.com\n"
+          printf "deployments.apps\nreplicasets.apps\nstatefulsets.apps\npods\nservices\nconfigmaps\nsecrets\nserviceaccounts\nroles.rbac.authorization.k8s.io\nrolebindings.rbac.authorization.k8s.io\nleases.coordination.k8s.io\npersistentvolumeclaims\nnetworkpolicies.networking.k8s.io\nvmusers.operator.victoriametrics.com\nvmauths.operator.victoriametrics.com\nvmagents.operator.victoriametrics.com\nvmsingles.operator.victoriametrics.com\nvmservicescrapes.operator.victoriametrics.com\n"
           ;;
         "get configmap -A -l app.kubernetes.io/name=kubeton-victoria-metrics,"*)
           [[ "$SCENARIO" != vm-inventory-denied ]] || return 1
@@ -86,6 +86,16 @@ for scenario in owned-all-namespaces owned-namespace prometheus-failure promethe
         "-n old-operator get networkpolicies.networking.k8s.io --ignore-not-found -o name")
           [[ "$SCENARIO" != vm-external-policy ]] || printf "networkpolicy.networking.k8s.io/vm-allow-metrics-traffic\n"
           ;;
+        "-n old-operator delete lease.coordination.k8s.io 57410f0d.victoriametrics.com "*)
+          [[ "$SCENARIO" != vm-lease-failure ]]
+          ;;
+        "-n old-operator get leases.coordination.k8s.io --ignore-not-found -o name")
+          if [[ "$SCENARIO" == vm-empty-namespace ]] && ! grep -Fq "delete lease.coordination.k8s.io 57410f0d.victoriametrics.com" "$EVENT_LOG"; then
+            printf "lease.coordination.k8s.io/57410f0d.victoriametrics.com\n"
+          elif [[ "$SCENARIO" == vm-shared-namespace ]]; then
+            printf "lease.coordination.k8s.io/another-controller\n"
+          fi
+          ;;
         "-n old-metrics get secrets --ignore-not-found -o name")
           [[ "$SCENARIO" != vm-shared-namespace ]] || printf "secret/external-credentials\n"
           ;;
@@ -134,7 +144,7 @@ for scenario in owned-all-namespaces owned-namespace prometheus-failure promethe
         if cleanup_victoria_metrics_resources; then exit 24; fi
         test "$KUBETON_RETAIN_VICTORIA_METRICS_STATE" = 1
         ;;
-      vm-failure)
+      vm-failure|vm-lease-failure)
         if cleanup_victoria_metrics_resources; then exit 22; fi
         test "$KUBETON_RETAIN_VICTORIA_METRICS_STATE" = 1
         cleanup_kubeton_managed_labeled_resources || true
@@ -158,6 +168,7 @@ grep -Fq -- 'delete deployments.apps -n old-operator -l app.kubernetes.io/name=v
 grep -Fq 'delete configmap -A -l app.kubernetes.io/name=kubeton-victoria-metrics,app.kubernetes.io/managed-by=kubeton' "$test_dir/vm-custom.log"
 grep -Fq -- 'delete serviceaccounts -n old-operator -l app.kubernetes.io/name=vm-operator' "$test_dir/vm-custom.log"
 grep -Fq -- '-n old-operator delete role vm-leader-election-role' "$test_dir/vm-custom.log"
+grep -Fq -- '-n old-operator delete lease.coordination.k8s.io 57410f0d.victoriametrics.com' "$test_dir/vm-custom.log"
 grep -Fq 'delete clusterrole vm-operator' "$test_dir/vm-custom.log"
 grep -Fq -- '-n old-operator delete networkpolicy vm-allow-metrics-traffic' "$test_dir/vm-policies.log"
 grep -Fq -- '-n old-operator delete networkpolicy vm-allow-webhook-traffic' "$test_dir/vm-policies.log"
@@ -177,8 +188,9 @@ for scenario in vm-orphan-unknown vm-untracked-shared vm-untracked-other-operato
 done
 grep -Fq -- 'delete deployments.apps -n vm -l app.kubernetes.io/name=victoria-metrics-operator' "$test_dir/vm-no-ledger.log"
 grep -Fq 'delete namespace old-metrics' "$test_dir/vm-empty-namespace.log"
-if grep -Fq 'delete namespace old-metrics' "$test_dir/vm-shared-namespace.log"; then
-  echo 'cleanup deleted a namespace containing unrelated credentials' >&2; exit 1
+grep -Fq 'delete namespace old-operator' "$test_dir/vm-empty-namespace.log"
+if grep -Eq 'delete namespace (old-metrics|old-operator)|delete lease[^ ]* another-controller' "$test_dir/vm-shared-namespace.log"; then
+  echo 'cleanup deleted an unrelated lease or a namespace containing unrelated resources' >&2; exit 1
 fi
 if grep -Eq 'delete (clusterrole|customresourcedefinition)' "$test_dir/vm-other-operator.log"; then
   echo 'cleanup removed cluster resources used by another operator' >&2; exit 1
@@ -188,9 +200,11 @@ cr_line="$(grep -n 'delete vmsingles.operator.victoriametrics.com' "$test_dir/vm
 test "$ledger_line" -lt "$cr_line"
 grep -Fq delete-recorded-vm-pvc "$test_dir/vm-pvc.log"
 grep -Fq $'delete-recorded-vm-pvc old-wallets\tcustom-main-wallet-keybundle' "$test_dir/wallet-custom.log"
-if grep -Fq 'delete configmap -A -l app.kubernetes.io/name=kubeton-victoria-metrics,' "$test_dir/vm-failure.log"; then
-  echo 'failed VM cleanup deleted its state ledger' >&2; exit 1
-fi
+for scenario in vm-failure vm-lease-failure; do
+  if grep -Fq 'delete configmap -A -l app.kubernetes.io/name=kubeton-victoria-metrics,' "$test_dir/$scenario.log"; then
+    echo 'failed VM cleanup deleted its state ledger' >&2; exit 1
+  fi
+done
 grep -Fq 'app.kubernetes.io/name!=kubeton-victoria-metrics' "$test_dir/vm-failure.log"
 if grep -Eq 'delete (persistentvolumeclaims|clusterrole|customresourcedefinition)|old-operator delete|delete [^ ]+ -n old-operator' "$test_dir/vm-shared.log"; then
   echo 'shared VM infrastructure was selected for deletion' >&2; exit 1

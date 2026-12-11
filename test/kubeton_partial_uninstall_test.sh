@@ -75,9 +75,12 @@ bash -euo pipefail -c '
   cleanup_observability_resources() { :; }
   cleanup_operator_release() { :; }
   cleanup_vault_release() { :; }
+  cleanup_native_local_pvs() { :; }
+  cleanup_native_local_storage_class() { :; }
   cleanup_encrypted_storage_class() { :; }
   cleanup_longhorn_release() { :; }
   cleanup_kubeton_managed_labeled_resources() { :; }
+  cleanup_kubeton_prerequisite_node_labels() { :; }
   verify_uninstall_leftovers() { echo "LocalPathCleanupLedger default/test-cleanup-ledger" >&2; return 1; }
   local_path_pv_host_path() { echo /mnt/ton-work; }
   local_path_pv_matches_claim() { :; }
@@ -118,5 +121,44 @@ if grep -Eq 'refusing host cleanup|confirmed-purge authorization|exists \(UID|un
 fi
 grep -Fq 'Error: could not inspect PVC default/unavailable.' "$test_dir/repeated-storage.log"
 grep -Fq 'LocalPathCleanupLedger default/test-cleanup-ledger' "$test_dir/repeated-storage.log"
+
+for mode in success shutdown-error; do
+  bash -euo pipefail -c '
+    source "$1"
+    mode="$2" events="$3"
+    list_ton_statefulsets() { :; }
+    stop_ton_for_destructive_cleanup() { echo shutdown >>"$events"; [[ "$mode" == success ]]; }
+    cleanup_native_local_pvs() { echo native-volumes >>"$events"; }
+    delete_ton_pvcs_for_statefulsets() { echo ton-claims >>"$events"; }
+    cleanup_kubectl_debug_pods() { :; }
+    cleanup_observability_resources() { echo observability >>"$events"; }
+    cleanup_operator_release() { :; }
+    cleanup_vault_release() { echo vault >>"$events"; }
+    delete_stale_ton_pvcs_without_fleet() { echo retry-ledger >>"$events"; }
+    cleanup_native_local_storage_class() { echo native-class >>"$events"; }
+    cleanup_encrypted_storage_class() { echo encrypted-class >>"$events"; }
+    cleanup_longhorn_release() { echo longhorn >>"$events"; }
+    cleanup_kubeton_managed_labeled_resources() { :; }
+    verify_uninstall_leftovers() { :; }
+    kubectl() {
+      case "$*" in
+        "get nodes -l ton.ton.org/kubeton-prereq=ready "*) printf "worker-1\t123\n" ;;
+        "label node worker-1 ton.ton.org/kubeton-prereq- --resource-version=123")
+          echo placement-label >>"$events"
+          ;;
+        *) echo "unexpected kubectl call: $*" >&2; return 1 ;;
+      esac
+    }
+    rc=0
+    run_uninstall_core || rc=$?
+    if [[ "$mode" == success ]]; then [[ "$rc" == 0 ]]; else [[ "$rc" != 0 ]]; fi
+  ' _ "$repo_root/charts/ton-k8s-operator/kubeton" "$mode" "$test_dir/sequence-$mode.events" \
+    >"$test_dir/sequence-$mode.log" 2>&1 || { cat "$test_dir/sequence-$mode.log" >&2; exit 1; }
+done
+
+diff -u <(printf '%s\n' shutdown native-volumes ton-claims observability vault retry-ledger native-class encrypted-class longhorn placement-label) \
+  "$test_dir/sequence-success.events"
+diff -u <(printf '%s\n' shutdown ton-claims observability vault retry-ledger native-class encrypted-class longhorn) \
+  "$test_dir/sequence-shutdown-error.events"
 
 echo 'kubeton partial-uninstall shutdown and storage reporting checks: PASS'

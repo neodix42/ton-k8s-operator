@@ -1439,6 +1439,9 @@ if bash -c '
   cleanup_observability_resources() { :; }
   cleanup_operator_release() { :; }
   cleanup_vault_release() { :; }
+  cleanup_native_local_pvs() { :; }
+  cleanup_native_local_storage_class() { :; }
+  cleanup_kubeton_prerequisite_node_labels() { :; }
   cleanup_encrypted_storage_class() { :; }
   cleanup_longhorn_release() { :; }
   delete_stale_ton_pvcs_without_fleet() { :; }

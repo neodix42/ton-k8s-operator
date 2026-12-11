@@ -348,4 +348,163 @@ PY
   [[ -d "$target" && -z "$(find "$target" -mindepth 1 -print -quit)" && -f "$test_dir/sibling" ]]
 )
 
+(
+  # Reproduce a fleet whose local-path class and native PVs remain after an
+  # earlier uninstall, including a claim that Kubernetes bound to another
+  # equal-sized slot. Keep the PV fence durable across a failed host scrub.
+  uninstall_state_file="$test_dir/uninstall.json"
+  root="$test_dir/host"
+  events="$test_dir/uninstall-events"
+  mountinfo="$test_dir/uninstall-mountinfo"
+  job_path="$test_dir/uninstall-mock.py"
+  identity='ton-k8s-operator.neodix42.io/native-local-pv'
+  claim=mytonctrl-tonnode-1
+  python3 - "$test_dir" "$uninstall_state_file" "$root" "$claim" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+test_dir, state, root = map(Path, sys.argv[1:4])
+claim = sys.argv[4]
+volumes = json.loads((test_dir / "volumes.json").read_text())["items"]
+bound = next(pv for pv in volumes if "-worker-a-" in pv["metadata"]["name"]
+             and pv["metadata"]["name"].endswith("-mytoncore"))
+unbound = next(pv for pv in volumes if "-worker-b-" in pv["metadata"]["name"]
+               and pv["metadata"]["name"].endswith("-ton-src"))
+for pv, uid, phase in ((bound, "bound-uid", "Bound"), (unbound, "unbound-uid", "Available")):
+    pv["metadata"].update(uid=uid, resourceVersion="1")
+    pv["status"] = {"phase": phase}
+    directory = root / pv["spec"]["local"]["path"].lstrip("/")
+    directory.mkdir(parents=True)
+    (directory / "payload").write_text(uid)
+bound["spec"]["claimRef"] = {"namespace": "default", "name": claim, "uid": "claim-uid"}
+pvc = {"metadata": {"name": claim, "namespace": "default", "uid": "claim-uid", "resourceVersion": "2",
+                    "labels": {"app.kubernetes.io/managed-by": "ton-k8s-operator",
+                               "app.kubernetes.io/name": "ton-node"}},
+       "spec": {"volumeName": bound["metadata"]["name"], "storageClassName": "local-path"}}
+foreign = {"metadata": {"name": "foreign-pv", "uid": "foreign-uid"}, "spec": {}}
+sc = json.loads((test_dir / "storage.json").read_text())
+sc["metadata"].update(uid="storage-uid", resourceVersion="1")
+state.write_text(json.dumps({"pvs": [bound, unbound, foreign], "pvc": pvc, "class": sc}))
+PY
+  cat >"$job_path" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+state_file, events = map(Path, sys.argv[1:3])
+args = sys.argv[3:]
+state = json.loads(state_file.read_text())
+volumes, pvc, sc = (state[key] for key in ("pvs", "pvc", "class"))
+identity = "ton-k8s-operator.neodix42.io/native-local-pv"
+finalizer = identity + "-cleanup"
+
+def event(message):
+    with events.open("a") as output:
+        print(message, file=output)
+
+if args == ["get", "pv", "-l", identity + "=true", "-o", "name"]:
+    for pv in volumes:
+        if pv["metadata"].get("labels", {}).get(identity) == "true":
+            print("persistentvolume/" + pv["metadata"]["name"])
+elif args == ["get", "pv", "-o", "json"]:
+    print(json.dumps({"items": volumes}))
+elif args[:4] == ["-n", "default", "get", "pvc"]:
+    if pvc:
+        print(json.dumps(pvc))
+elif args[:3] == ["get", "pvc", "-A"]:
+    if pvc:
+        print(pvc["spec"]["volumeName"])
+elif args[:3] == ["get", "storageclass", "local-path"]:
+    if sc:
+        print(json.dumps(sc))
+elif args[:3] == ["get", "pv,pvc", "-A"]:
+    for resource in volumes + ([pvc] if pvc else []):
+        print(resource["spec"].get("storageClassName", ""))
+elif args[:2] == ["patch", "pv"]:
+    pv = next(item for item in volumes if item["metadata"]["name"] == args[2])
+    metadata = pv["metadata"]
+    test, update = json.loads(args[5])
+    assert test["value"] == metadata["resourceVersion"]
+    metadata["finalizers"] = update["value"]
+    metadata["resourceVersion"] = str(int(metadata["resourceVersion"]) + 1)
+    print(metadata["resourceVersion"])
+    if not metadata["finalizers"]:
+        assert metadata["deletionTimestamp"]
+        volumes.remove(pv)
+        event("released PV " + pv["status"]["phase"])
+elif args[:2] == ["delete", "--raw"]:
+    api = args[2]
+    if "/persistentvolumes/" in api:
+        resource = next(item for item in volumes if item["metadata"]["name"] == api.rsplit("/", 1)[-1])
+        assert resource["metadata"]["finalizers"] == [finalizer]
+        resource["metadata"]["deletionTimestamp"] = "2026-12-11T00:00:00Z"
+        event("fenced PV " + resource["status"]["phase"])
+    elif "/persistentvolumeclaims/" in api:
+        resource = pvc
+        state["pvc"] = None
+        event("deleted TON claim")
+    else:
+        assert api == "/apis/storage.k8s.io/v1/storageclasses/local-path"
+        resource = sc
+        state["class"] = None
+        event("deleted native class")
+    preconditions = json.load(sys.stdin)["preconditions"]
+    assert all(preconditions[field] == resource["metadata"][field] for field in ("uid", "resourceVersion"))
+else:
+    sys.exit(f"unexpected native uninstall call {args!r}")
+state_file.write_text(json.dumps(state))
+PY
+  kubectl() { python3 "$job_path" "$uninstall_state_file" "$events" "$@"; }
+  resolve_node_name_for_hostname_value() { printf '%s' "$1"; }
+  resolve_tonnode_name_from_values() { printf tonnode; }
+  verify_no_pod_references_for_pvc() { [[ "$*" == "default $claim" ]]; }
+  wait_pvc_gone() { [[ -z "$(kubectl -n "$1" get pvc "$2")" ]]; }
+  wait_pv_gone() { [[ "$(kubectl get pv -l "$identity=true" -o name)" != *"/$1"* ]]; }
+  recorded_pvc_is_absent_and_unmounted() {
+    [[ "$1" == "default/$claim" && "$2" == claim-uid ]] && wait_pvc_gone default "$claim"
+  }
+  forget_native_local_pv_cleanup_record() {
+    [[ "$2 $3 $4" == "bound-uid default/$claim claim-uid" ]] || return 1
+    printf 'forgot the completed bound PV record\n' >>"$events"
+  }
+  cleanup_local_path_provisioner_data() {
+    local -n targets="$1"
+    local node script clean_rc=0
+    [[ ${#targets[@]} -eq 2 ]] || return 1
+    for node in worker-a worker-b; do
+      script="$(build_local_path_cleanup_script "$node" "" "$1" "$2")" || return 1
+      printf '%s\n' "$script" | sed -e "s@^host_root=/host@host_root=$root@" -e "s@/proc/self/mountinfo@$mountinfo@" \
+        | sh || clean_rc=1
+    done
+    return "$clean_rc"
+  }
+
+  bound_path="$(find "$root" -type d -name '*-worker-a-*-mytoncore')"
+  printf '24 23 0:1 / %s/nested rw - ext4 /dev/mock rw\n' "$bound_path" >"$mountinfo"
+  if cleanup_native_local_pvs; then
+    echo 'native uninstall succeeded despite the mounted bound PV directory' >&2
+    exit 1
+  fi
+  [[ -f "$bound_path/payload" && "$(kubectl get pv -l "$identity=true" -o name | wc -l)" == 2 ]]
+  if cleanup_native_local_storage_class; then
+    echo 'native StorageClass was removed while its PVs were still present' >&2
+    exit 1
+  fi
+  : >"$mountinfo"
+  cleanup_native_local_pvs
+  cleanup_native_local_storage_class
+  cleanup_native_local_pvs
+  cleanup_native_local_storage_class
+  [[ -z "$(find "$root" -type f)" ]]
+  [[ "$(cat "$events")" == $'fenced PV Bound\ndeleted TON claim\nfenced PV Available\nforgot the completed bound PV record\nreleased PV Bound\nreleased PV Available\ndeleted native class' ]]
+  python3 - "$uninstall_state_file" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as source:
+    state = json.load(source)
+assert [pv["metadata"]["name"] for pv in state["pvs"]] == ["foreign-pv"]
+PY
+)
+
 echo 'kubeton native local PV checks: PASS'

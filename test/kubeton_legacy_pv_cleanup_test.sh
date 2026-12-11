@@ -152,6 +152,7 @@ collect_pv_cleanup_ledger_rows() {
   while IFS= read -r line; do [[ -z "$line" ]] || output+=("$line"); done < "$fixture_dir/pv-ledger"
 }
 clear_local_path_cleanup_ledgers() { printf 'clear-ledger\n' >> "$events"; }
+prune_storage_cleanup_ledger() { clear_local_path_cleanup_ledgers; }
 local_path_pv_is_provisioned_by_local_path() { [[ "$mock_provisioner" == rancher.io/local-path ]]; }
 local_path_pv_host_path() {
   if [[ "$scenario" == local-unsafe ]]; then printf /../etc; elif [[ "$mock_driver" == "" ]]; then printf /data/pvc-claim-uid_default_ton-work-tonnode-7; fi

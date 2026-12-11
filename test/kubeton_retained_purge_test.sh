@@ -13,7 +13,7 @@ python3 - "$repo_root/test/kubeton_legacy_pv_cleanup_test.sh" "$temporary/fixtur
 import sys
 source = open(sys.argv[1]).read().split("<<'SCENARIO'\n", 1)[1].split("\nSCENARIO\n", 1)[0]
 source = source.split('cleanup_legacy_ton_pvs_for_statefulsets trusted_sts_rows "$command_label"', 1)[0]
-source = source.replace('source "$1"', 'source "$1"\nproduction_ledger_writer="$(declare -f record_local_path_cleanup_ledger)"', 1)
+source = source.replace('source "$1"', 'source "$1"\nproduction_ledger_writer="$(declare -f record_local_path_cleanup_ledger prune_storage_cleanup_ledger)"', 1)
 open(sys.argv[2], 'w').write(source)
 PY
 
@@ -62,6 +62,8 @@ kubectl() {
   case "$args" in
     '-n kube-system get configmap retained-test --ignore-not-found -o jsonpath={.metadata.name}')
       [[ ! -e "$fixture_dir/configmap.json" ]] || printf retained-test ;;
+    '-n kube-system get configmap retained-test --ignore-not-found -o jsonpath={.metadata.uid}'*)
+      [[ ! -e "$fixture_dir/configmap.json" ]] || printf 'ledger-uid|1|kubeton-local-path-cleanup-ledger|test-id' ;;
     '-n kube-system get configmap retained-test -o jsonpath={.metadata.labels.app\.kubernetes\.io/name}')
       printf kubeton-local-path-cleanup-ledger ;;
     '-n kube-system get configmap retained-test -o jsonpath={.metadata.labels.ton\.ton\.org/kubeton-storage-cleanup}')
@@ -80,7 +82,18 @@ print(json.dumps({"data":data}))' "$@" ;;
       [[ "$scenario" != ledger-error ]] || return 1
       cat > "$fixture_dir/configmap.json"
       printf 'persist-ledger\n' >> "$events" ;;
-    '-n kube-system delete configmap retained-test --ignore-not-found --wait=true')
+    '-n kube-system patch configmap retained-test --type=merge -p '*)
+      python3 -c 'import json,sys
+path, raw = sys.argv[1:]
+patch = json.loads(raw)
+assert patch["metadata"]["resourceVersion"] == "1"
+with open(path) as ledger:
+    config = json.load(ledger)
+config["data"].update(patch["data"])
+with open(path, "w") as ledger:
+    json.dump(config, ledger)' "$fixture_dir/configmap.json" "${@: -1}" ;;
+    'delete --raw /api/v1/namespaces/kube-system/configmaps/retained-test -f -')
+      [[ "$(cat)" == '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"ledger-uid","resourceVersion":"1"}}' ]] || return 1
       printf 'clear-ledger\n' >> "$events"
       rm -f "$fixture_dir/configmap.json" ;;
     "get pv $mock_pv --ignore-not-found -o jsonpath={.metadata.uid}"*persistentVolumeReclaimPolicy*)
@@ -106,8 +119,33 @@ delete_pv_and_wait_for_gone() {
 }
 
 status=0
+if [[ "$scenario" == mixed || "$scenario" == mixed-conflict ]]; then
+  native_pv=kubeton-local-path-worker-123456789012-ton-work
+  static_row="$native_pv"$'\tdefault/ton-work-tonnode-7\tstatic-uid\tstatic-claim-uid\tRetain\t\t\t'
+  vault_handle=vault-volume-handle
+  [[ "$scenario" != mixed-conflict ]] || vault_handle=volume-handle
+  vault_row=$'pv-vault\tvault/data-vault-0\tvault-uid\tvault-claim-uid\tDelete\tdriver.longhorn.io\t'"$vault_handle"$'\tvault-backend-uid'
+  empty_targets=()
+  foreign_records=("$static_row" "$vault_row")
+  record_local_path_cleanup_ledger empty_targets foreign_records
+fi
 cleanup_legacy_ton_pvs_for_statefulsets trusted_sts_rows uninstall || status=$?
 case "$scenario" in
+  mixed)
+    [[ "$status" == 0 && -e "$fixture_dir/configmap.json" ]]
+    grep -Fxq 'delete-backend' "$events"
+    [[ "$(read_cm_data pv-targets)" == "$static_row"$'\n'"$vault_row" ]]
+    [[ -z "$(read_cm_data retained-purge-targets)" ]]
+    forget_native_local_pv_cleanup_record "$native_pv" different-pv-uid default/ton-work-tonnode-7 static-claim-uid
+    [[ "$(read_cm_data pv-targets)" == "$static_row"$'\n'"$vault_row" ]]
+    forget_native_local_pv_cleanup_record "$native_pv" static-uid default/ton-work-tonnode-7 static-claim-uid
+    [[ "$(read_cm_data pv-targets)" == "$vault_row" ]]
+    storage_cleanup_ledger_has_pending_longhorn_targets
+    ;;
+  mixed-conflict)
+    [[ "$status" != 0 && -e "$fixture_dir/configmap.json" ]]
+    ! grep -Eq '^delete-(backend|host-directory|pv)$' "$events"
+    ;;
   no-purge|ledger-error|mounted|attached|rebound-handle|backend-attached)
     [[ "$status" != 0 ]]
     ! grep -Eq '^delete-(backend|host-directory|pv)$' "$events"
@@ -190,7 +228,7 @@ esac
 SCENARIO
 
 passes=0
-for mode in longhorn local interrupted local-retry local-path-change no-purge no-authorization auth-without-purge malformed-authorization changed-authorization cross-fleet mounted attached rebound-handle backend-attached ledger-error; do
+for mode in longhorn local interrupted local-retry local-path-change no-purge no-authorization auth-without-purge malformed-authorization changed-authorization cross-fleet mounted attached rebound-handle backend-attached ledger-error mixed mixed-conflict; do
   mkdir "$temporary/$mode"
   if ! bash "$temporary/scenario.sh" "$repo_root/charts/ton-k8s-operator/kubeton" "$mode" "$temporary/$mode" "$temporary/fixture.sh" >"$temporary/$mode.log" 2>&1; then
     echo "retained purge scenario failed: $mode" >&2

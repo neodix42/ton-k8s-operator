@@ -9011,6 +9011,7 @@ delete_volume_attachments_for_pv() {
 
 delete_vault_pvcs_and_backing_volumes() {
   local -a pvc_rows=()
+  local -a vault_claim_scope=("${VAULT_NAMESPACE}/*")
   local namespace_marker pvc_rows_output pvc
 
   if ! namespace_marker="$(kubectl get namespace "$VAULT_NAMESPACE" --ignore-not-found -o jsonpath='{.metadata.uid}' 2>/dev/null)"; then
@@ -9019,7 +9020,8 @@ delete_vault_pvcs_and_backing_volumes() {
   fi
   namespace_marker="$(trim_whitespace "$namespace_marker")"
   if [[ -z "$namespace_marker" ]]; then
-    return 0
+    cleanup_recorded_local_path_data "cleanup" vault_claim_scope
+    return
   fi
 
   if ! pvc_rows_output="$(kubectl -n "$VAULT_NAMESPACE" get pvc -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)"; then
@@ -9032,11 +9034,7 @@ delete_vault_pvcs_and_backing_volumes() {
     append_unique_item "$VAULT_NAMESPACE"$'\t'"$pvc" pvc_rows
   done <<<"$pvc_rows_output"
 
-  if [[ ${#pvc_rows[@]} -eq 0 ]]; then
-    return 0
-  fi
-
-  delete_pvc_rows_and_backing_volumes pvc_rows "cleanup"
+  delete_pvc_rows_and_backing_volumes pvc_rows "cleanup" false "" vault_claim_scope
 }
 
 storage_list_helm_releases() {
@@ -10716,7 +10714,9 @@ configure_vault_for_ton() {
   kubectl -n "$TON_NAMESPACE" create secret generic "$TON_VAULT_CREDS_SECRET" \
     --from-literal=VAULT_ADDR="$VAULT_ADDR_INTERNAL" \
     --from-literal=VAULT_TOKEN="$ton_token" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null || return 1
+    --dry-run=client -o yaml \
+    | kubectl label --local -f - app.kubernetes.io/managed-by=kubeton -o yaml \
+    | kubectl -n "$TON_NAMESPACE" apply -f - >/dev/null || return 1
 
   return 0
 }
@@ -11630,7 +11630,7 @@ build_local_path_cleanup_script() {
   local pattern_rows_name="$4"
   local -n exact_rows_ref="$exact_rows_name"
   local -n pattern_rows_ref="$pattern_rows_name"
-  local row row_node path pv pvc_ref ns pvc pattern
+  local row row_node path pv pvc_ref pv_uid pvc_uid origin ns pvc pattern
   local emitted=0
 
   {
@@ -11653,6 +11653,7 @@ build_local_path_cleanup_script() {
     printf '  fi\n'
     printf '  rm -f "$rm_errors" >/dev/null 2>&1 || true\n'
     printf '}\n'
+    native_local_host_path_guard_script
     printf 'remove_pattern_matches() {\n'
     printf '  pattern="$1"\n'
     printf '  label="$2"\n'
@@ -11673,12 +11674,22 @@ build_local_path_cleanup_script() {
 
     for row in "${exact_rows_ref[@]}"; do
       [[ -z "$row" ]] && continue
-      IFS=$'\t' read -r row_node path pv pvc_ref <<<"$row"
+      IFS=$'\t' read -r row_node path pv pvc_ref pv_uid pvc_uid origin <<<"$row"
       [[ "$row_node" == "$node" ]] || continue
       path="$(local_path_absolute_target "$path" 2>/dev/null || true)"
       [[ -n "$path" ]] || continue
       printf 'target="$host_root"%s\n' "$(shell_quote "$path")"
-      printf 'remove_path_if_present "$target" "${target#$host_root/}"\n'
+      if [[ "$origin" == native ]]; then
+        printf 'if [ -e "$target" ] || [ -L "$target" ]; then\n'
+        printf '  if verify_native_local_host_path "$target"; then\n'
+        printf '    remove_path_if_present "$target" "${target#$host_root/}"\n'
+        printf '  else\n'
+        printf '    remaining=1\n'
+        printf '  fi\n'
+        printf 'fi\n'
+      else
+        printf 'remove_path_if_present "$target" "${target#$host_root/}"\n'
+      fi
       emitted=1
     done
 
@@ -11697,6 +11708,28 @@ build_local_path_cleanup_script() {
   } || return 1
 
   (( emitted == 1 ))
+}
+
+native_local_host_path_guard_script() {
+  cat <<'NATIVE_LOCAL_HOST_PATH_GUARD'
+verify_native_local_host_path() {
+  if [ ! -d "$1" ] || [ "$(readlink -f -- "$1")" != "$1" ]; then
+    echo "Expected a real directory at $1" >&2
+    return 1
+  fi
+  # Refuse mount points and submounts, including same-device bind mounts.
+  TARGET="$1" awk '
+    BEGIN {
+      path = ENVIRON["TARGET"]
+      for (i = 1; i <= length(path); i++) {
+        c = substr(path, i, 1)
+        target = target (c == " " ? sprintf("%c040", 92) : (c == sprintf("%c", 92) ? sprintf("%c134", 92) : c))
+      }
+    }
+    $5 == target || index($5, target "/") == 1 { exit 1 }
+  ' /proc/self/mountinfo || { echo "Cannot safely clear mounted path $1" >&2; return 1; }
+}
+NATIVE_LOCAL_HOST_PATH_GUARD
 }
 
 wait_local_path_cleanup_pod_done() {
@@ -12926,14 +12959,153 @@ clear_local_path_cleanup_ledgers() {
   done <<<"$locations"
 }
 
+# Keep any unrelated storage records in the shared ConfigMap. Use its
+# resourceVersion as a precondition so cleanup cannot drop rows added by
+# another command between the read and write.
+prune_storage_cleanup_ledger() {
+  local -n done_exact_ref="$1" done_pv_ref="$2"
+  local ns name location identity uid version purpose owner row pv pvc_ref pv_uid pvc_uid retained_key ignored
+  local targets="" pv_targets="" authorizations="" patch
+  local -a current_exact=() current_pvs=() current_authorizations=()
+  local -A done_exact=() done_pv=() done_identities=()
+
+  location="$(list_local_path_cleanup_ledger_locations)" || return 1
+  [[ -n "$location" ]] || return 0
+  IFS=$'\t' read -r ns name <<<"$location"
+  identity="$(kubectl -n "$ns" get configmap "$name" --ignore-not-found \
+    -o jsonpath='{.metadata.uid}{"|"}{.metadata.resourceVersion}{"|"}{.metadata.labels.app\.kubernetes\.io/name}{"|"}{.metadata.labels.ton\.ton\.org/kubeton-storage-cleanup}')" || return 1
+  [[ -n "$identity" ]] || return 0
+  IFS='|' read -r uid version purpose owner <<<"$identity"
+  if [[ -z "$uid" || -z "$version" || "$purpose" != kubeton-local-path-cleanup-ledger || "$owner" != "$(local_path_cleanup_ledger_id)" ]]; then
+    echo "Error: refusing to update storage cleanup ledger ${ns}/${name}: its ownership or identity could not be verified." >&2
+    return 1
+  fi
+  collect_local_path_cleanup_ledger_rows current_exact || return 1
+  collect_pv_cleanup_ledger_rows current_pvs || return 1
+  collect_retained_purge_authorization_rows current_authorizations || return 1
+
+  for row in "${done_exact_ref[@]}"; do
+    [[ -n "$row" ]] || continue
+    done_exact["$row"]=1
+    IFS=$'\t' read -r ignored ignored pv pvc_ref pv_uid pvc_uid <<<"$row"
+    done_identities["${pv}|${pvc_ref}|${pv_uid}|${pvc_uid}"]=1
+  done
+  for row in "${done_pv_ref[@]}"; do
+    [[ -n "$row" ]] || continue
+    done_pv["$row"]=1
+    IFS=$'\t' read -r pv pvc_ref pv_uid pvc_uid ignored <<<"$row"
+    done_identities["${pv}|${pvc_ref}|${pv_uid}|${pvc_uid}"]=1
+  done
+  for row in "${current_exact[@]}"; do
+    [[ -n "${done_exact[$row]+present}" ]] || targets+="$row"$'\n'
+  done
+  for row in "${current_pvs[@]}"; do
+    [[ -n "${done_pv[$row]+present}" ]] || pv_targets+="$row"$'\n'
+  done
+  for row in "${current_authorizations[@]}"; do
+    IFS='|' read -r pv pvc_ref pv_uid pvc_uid ignored <<<"$row"
+    retained_key="${pv}|${pvc_ref}|${pv_uid}|${pvc_uid}"
+    [[ -n "${done_identities[$retained_key]+present}" ]] || authorizations+="$row"$'\n'
+  done
+
+  if [[ -z "$targets$pv_targets$authorizations" ]]; then
+    printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":%s,"resourceVersion":%s}}' \
+      "$(json_quote "$uid")" "$(json_quote "$version")" \
+      | kubectl delete --raw "/api/v1/namespaces/${ns}/configmaps/${name}" -f - >/dev/null
+    return
+  fi
+  printf -v patch '{"metadata":{"resourceVersion":%s},"data":{"targets":%s,"pv-targets":%s,"retained-purge-targets":%s}}' \
+    "$(json_quote "$version")" "$(json_quote "$targets")" "$(json_quote "$pv_targets")" "$(json_quote "$authorizations")"
+  kubectl -n "$ns" patch configmap "$name" --type=merge -p "$patch" >/dev/null
+}
+
+forget_native_local_pv_cleanup_record() {
+  local expected_pv="$1" expected_uid="$2" expected_claim="$3" expected_claim_uid="$4"
+  local row pv pvc_ref pv_uid pvc_uid policy driver handle backend_uid
+  local -a all_pv_rows=() obsolete_pv_rows=() no_exact_rows=()
+
+  [[ -n "$expected_pv" && -n "$expected_uid" && -n "$expected_claim" && -n "$expected_claim_uid" ]] || return 1
+  collect_pv_cleanup_ledger_rows all_pv_rows || return 1
+  for row in "${all_pv_rows[@]}"; do
+    IFS=$'\t' read -r pv pvc_ref pv_uid pvc_uid policy driver handle backend_uid <<<"$row"
+    if [[ "$pv" == "$expected_pv" && "$pv_uid" == "$expected_uid" && "$pvc_ref" == "$expected_claim" \
+       && "$pvc_uid" == "$expected_claim_uid" && "$policy" == Retain && -z "$driver$handle$backend_uid" ]]; then
+      obsolete_pv_rows+=("$row")
+    fi
+  done
+  (( ${#obsolete_pv_rows[@]} > 0 )) || return 0
+  prune_storage_cleanup_ledger no_exact_rows obsolete_pv_rows
+}
+
+storage_claim_matches_patterns() {
+  local claim="$1" pattern
+  shift
+  for pattern in "$@"; do
+    [[ "$claim" == $pattern ]] && return 0
+  done
+  return 1
+}
+
+select_scoped_storage_cleanup_rows() {
+  local -n exact_selection="$1" pv_selection="$2" claim_patterns="$3"
+  local row pv pvc_ref driver handle
+  local -a selected_exact_rows=() selected_pv_rows=() unselected_pvs=() unselected_exact=()
+  local -A selected_pvs=() selected_handles=()
+
+  for row in "${exact_selection[@]}"; do
+    [[ -n "$row" ]] || continue
+    IFS=$'\t' read -r _ _ pv pvc_ref _ <<<"$row"
+    if storage_claim_matches_patterns "$pvc_ref" "${claim_patterns[@]}"; then
+      selected_pvs["$pv"]=1
+      selected_exact_rows+=("$row")
+    else
+      unselected_exact+=("$row")
+    fi
+  done
+  for row in "${pv_selection[@]}"; do
+    [[ -n "$row" ]] || continue
+    IFS=$'\t' read -r pv pvc_ref _ _ _ driver handle _ <<<"$row"
+    if storage_claim_matches_patterns "$pvc_ref" "${claim_patterns[@]}"; then
+      selected_pvs["$pv"]=1
+      selected_pv_rows+=("$row")
+      [[ -z "$driver$handle" ]] || selected_handles["${driver}|${handle}"]=1
+    else
+      unselected_pvs+=("$row")
+    fi
+  done
+
+  # An out-of-scope row for the same PV or CSI handle is still a conflict.
+  # Scoping must never make a reused backend appear exclusive.
+  for row in "${unselected_exact[@]}"; do
+    IFS=$'\t' read -r _ _ pv _ <<<"$row"
+    if [[ -n "${selected_pvs[$pv]+present}" ]]; then
+      echo "Error: refusing scoped cleanup for PV ${pv}: another claim is recorded for it in the cleanup ledger." >&2
+      return 1
+    fi
+  done
+  for row in "${unselected_pvs[@]}"; do
+    IFS=$'\t' read -r pv _ _ _ _ driver handle _ <<<"$row"
+    if [[ -n "${selected_pvs[$pv]+present}" || -n "${selected_handles[${driver}|${handle}]+present}" ]]; then
+      echo "Error: refusing scoped cleanup for PV ${pv}: another claim is recorded for it or its CSI handle in the cleanup ledger." >&2
+      return 1
+    fi
+  done
+  exact_selection=("${selected_exact_rows[@]}")
+  pv_selection=("${selected_pv_rows[@]}")
+}
+
 cleanup_recorded_local_path_data() {
   local label="${1:-cleanup}"
+  local scope="${2:-}"
   local -a exact_rows=()
   local -a pv_rows=()
   local -a pattern_rows=()
 
   collect_local_path_cleanup_ledger_rows exact_rows || return 1
   collect_pv_cleanup_ledger_rows pv_rows || return 1
+  if [[ -n "$scope" ]]; then
+    select_scoped_storage_cleanup_rows exact_rows pv_rows "$scope" || return 1
+  fi
   [[ ${#exact_rows[@]} -gt 0 || ${#pv_rows[@]} -gt 0 ]] || return 0
 
   if [[ ${#exact_rows[@]} -gt 0 ]]; then
@@ -12962,7 +13134,11 @@ cleanup_recorded_local_path_data() {
     report_storage_cleanup_refusal "Error: cleanup ledger still has unresolved PV or backend-volume data; it will be retained for retry."
     return 1
   fi
-  clear_local_path_cleanup_ledgers
+  if [[ -n "$scope" ]]; then
+    prune_storage_cleanup_ledger exact_rows pv_rows
+  else
+    clear_local_path_cleanup_ledgers
+  fi
 }
 
 collect_local_path_cleanup_ledger_leftovers() {
@@ -12994,6 +13170,7 @@ delete_pvc_rows_and_backing_volumes() {
   # Confirmed fleet purge may discover retained recovery PVs after deleting
   # their claims, before ordinary ledger reconciliation would reject Retain.
   local legacy_sts_rows_name="${4:-}"
+  local claim_scope_name="${5:-}"
   local -n pvc_rows_ref="$pvc_rows_name"
   local -a local_path_exact_rows=()
   local -a recorded_pv_rows=()
@@ -13002,18 +13179,28 @@ delete_pvc_rows_and_backing_volumes() {
   local -a normally_deletable_pvc_rows=()
   local -a unresolved_local_pvc_rows=()
   local -a failed_pvc_rows=()
+  local -a cleanup_claim_patterns=()
   local row ns pvc_name volume failed_row ledger_row ledger_pvc_ref ledger_pvc_uid expected_pvc_uid recorded_pvc_matches
   local -a wait_pids=()
   local -a wait_rows=()
   local i exact_inventory_rc=0 generic_inventory_rc=0 hard_inventory_rc=0 unresolved_local_rc=0 delete_rc=0 cleanup_rc=0
 
+  if [[ -n "$claim_scope_name" ]]; then
+    local -n claim_scope_ref="$claim_scope_name"
+    cleanup_claim_patterns=("${claim_scope_ref[@]}")
+  fi
   if [[ ${#pvc_rows_ref[@]} -eq 0 ]]; then
+    if (( ${#cleanup_claim_patterns[@]} > 0 )); then
+      cleanup_recorded_local_path_data "$label" cleanup_claim_patterns
+      return
+    fi
     return 0
   fi
 
   for row in "${pvc_rows_ref[@]}"; do
     IFS=$'\t' read -r ns pvc_name <<<"$row"
     [[ -z "$ns" || -z "$pvc_name" ]] && continue
+    append_unique_item "${ns}/${pvc_name}" cleanup_claim_patterns
     if ! volume="$(kubectl -n "$ns" get pvc "$pvc_name" --ignore-not-found -o jsonpath='{.spec.volumeName}' 2>/dev/null)"; then
       echo "Error: could not inspect PVC ${ns}/${pvc_name} before deleting backing storage." >&2
       hard_inventory_rc=1
@@ -13156,7 +13343,7 @@ delete_pvc_rows_and_backing_volumes() {
   # The PVC is gone now, so no Kubernetes pod can still mount its RWO
   # filesystem.  The persisted ledger makes this retryable if the privileged
   # cleanup pod cannot remove the host directory on this attempt.
-  if ! cleanup_recorded_local_path_data "$label"; then
+  if ! cleanup_recorded_local_path_data "$label" cleanup_claim_patterns; then
     cleanup_rc=1
   fi
   if (( cleanup_rc == 0 )) && ! cleanup_local_path_provisioner_data empty_local_path_exact_rows local_path_pattern_rows "$label"; then
@@ -13288,8 +13475,8 @@ cleanup_legacy_ton_pvs_for_statefulsets() {
   local label="${2:-cleanup}"
   local -n trusted_sts_rows_ref="$trusted_sts_rows_name"
   local snapshot row rechecked pv pv_uid ns pvc pvc_uid reclaim driver handle provisioner managed_by app_name resource_policy extra
-  local sts_row sts_ns sts_name prefix ordinal trusted live_uid path node longhorn_identity longhorn_uid longhorn_state longhorn_node longhorn_current_node rc=0
-  local -a exact_rows=() pv_rows=() local_nodes=() retained_authorizations=()
+  local sts_row sts_ns sts_name prefix ordinal trusted live_uid path node longhorn_identity longhorn_uid longhorn_state longhorn_node longhorn_current_node native_label rc=0
+  local -a exact_rows=() pv_rows=() local_nodes=() retained_authorizations=() legacy_claim_scope=()
   local rejection_reason field_separators claim_identity
   local -A pv_snapshot_counts=() pv_snapshot_uids=() conflicting_pv_names=() claim_uid_pvs=() conflicting_claim_uids=() pv_uid_names=() conflicting_pv_uids=()
   local snapshot_path='{.metadata.name}{"|"}{.metadata.uid}{"|"}{.spec.claimRef.namespace}{"|"}{.spec.claimRef.name}{"|"}{.spec.claimRef.uid}{"|"}{.spec.persistentVolumeReclaimPolicy}{"|"}{.spec.csi.driver}{"|"}{.spec.csi.volumeHandle}{"|"}{.metadata.annotations.pv\.kubernetes\.io/provisioned-by}{"|"}{.metadata.labels.app\.kubernetes\.io/managed-by}{"|"}{.metadata.labels.app\.kubernetes\.io/name}{"|"}{.metadata.annotations.helm\.sh/resource-policy}'
@@ -13327,6 +13514,17 @@ cleanup_legacy_ton_pvs_for_statefulsets() {
       fi
     fi
     [[ -n "$pv" && -n "$ns" && -n "$pvc" ]] || continue
+    # Uninstall inventories static kubeton local-path PVs before dynamic
+    # recovery. Their Retain policy and deterministic names belong to that
+    # teardown path even if a previous attempt already removed their PVCs.
+    if [[ "$label" == uninstall && "$pv" == kubeton-local-path-* ]]; then
+      if ! native_label="$(kubectl get pv "$pv" --ignore-not-found \
+        -o 'jsonpath={.metadata.labels.ton-k8s-operator\.neodix42\.io/native-local-pv}')"; then
+        rc=1
+        continue
+      fi
+      [[ "$native_label" != true ]] || continue
+    fi
     trusted=false
     if pvc_is_configured_ton_claim_template "$ns" "$pvc"; then
       trusted=true
@@ -13457,6 +13655,7 @@ cleanup_legacy_ton_pvs_for_statefulsets() {
     fi
     echo "[${label}] Recovering cleanup state for legacy TON PV ${pv}, formerly ${ns}/${pvc}."
     append_unique_item "$pv"$'\t'"$ns/$pvc"$'\t'"$pv_uid"$'\t'"$pvc_uid"$'\t'"$reclaim"$'\t'"$driver"$'\t'"$handle"$'\t'"$longhorn_uid" pv_rows
+    append_unique_item "${ns}/${pvc}" legacy_claim_scope
   done
 
   if [[ ${#pv_rows[@]} -gt 0 ]]; then
@@ -13467,7 +13666,7 @@ cleanup_legacy_ton_pvs_for_statefulsets() {
     else
       record_local_path_cleanup_ledger exact_rows pv_rows || return 1
     fi
-    cleanup_recorded_local_path_data "$label" || rc=1
+    cleanup_recorded_local_path_data "$label" legacy_claim_scope || rc=1
   fi
   return "$rc"
 }
@@ -15678,7 +15877,7 @@ delete_ton_pvcs_for_statefulsets() {
   return "$cleanup_rc"
 }
 
-native_local_pv_reset_fields() {
+native_local_pv_fields() {
   python3 -c '
 import hashlib
 import json
@@ -15686,7 +15885,7 @@ import posixpath
 import re
 import sys
 
-name, configured_root = sys.argv[1:]
+name, configured_root, operation = sys.argv[1:]
 volumes = json.load(sys.stdin)["items"]
 pv = next((volume for volume in volumes if volume["metadata"]["name"] == name), None)
 if pv is None:
@@ -15700,6 +15899,7 @@ path = spec.get("local", {}).get("path", "")
 claim = spec.get("claimRef", {})
 uid = claim.get("uid", "")
 marker = annotations.get(identity + "-reset", "")
+cleanup_finalizer = identity + "-cleanup"
 terms = spec.get("nodeAffinity", {}).get("required", {}).get("nodeSelectorTerms", [])
 digest = hashlib.sha256(f"local-path/{node}".encode()).hexdigest()[:12]
 node_part = node.replace(".", "-")[:15].rstrip("-")
@@ -15707,13 +15907,22 @@ prefix = f"kubeton-local-path-{node_part}-{digest}"
 names = {f"{prefix}-{slot}" for slot in ("ton-work", "ton-src", "mytoncore", "mytonctrl")}
 fields = (metadata.get("uid", ""), metadata.get("resourceVersion", ""), uid,
           claim.get("namespace", ""), claim.get("name", ""), node)
+has_claim = bool(claim)
+identifier_fields = fields if has_claim else (fields[0], fields[1], node)
+phase = pv.get("status", {}).get("phase", "unknown")
+deleting = bool(metadata.get("deletionTimestamp"))
+finalizers = metadata.get("finalizers", [])
 if (labels.get("app.kubernetes.io/managed-by") != "kubeton" or labels.get(identity) != "true"
         or name not in names or not configured_root.startswith("/") or ".." in configured_root.split("/")
         or root == "/" or path != posixpath.join(root, name)
         or re.search(r"[\x00-\x1f\x7f]", path)
-        or spec.get("storageClassName") != "local-path" or spec.get("hostPath")
-        or spec.get("persistentVolumeReclaimPolicy") != "Retain" or metadata.get("deletionTimestamp")
-        or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", field) for field in fields)
+        or spec.get("storageClassName") != "local-path" or spec.get("hostPath") or spec.get("csi")
+        or spec.get("persistentVolumeReclaimPolicy") != "Retain"
+        or annotations.get("helm.sh/resource-policy") == "keep"
+        or (operation == "reset" and (not has_claim or deleting or cleanup_finalizer in finalizers))
+        or (operation == "cleanup" and deleting and cleanup_finalizer not in finalizers)
+        or (operation == "cleanup" and not has_claim and phase in ("Bound", "Released"))
+        or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", field) for field in identifier_fields)
         or (marker and not re.fullmatch(re.escape(uid) + r"/[a-z0-9][a-z0-9-]{0,62}", marker))
         or len(terms) != 1 or set(terms[0]) != {"matchExpressions"}
         or len(terms[0]["matchExpressions"]) != 1):
@@ -15734,8 +15943,203 @@ for other in volumes:
         normalized = posixpath.normpath("/" + other_path.lstrip("/"))
         if posixpath.commonpath((normalized, path)) in (normalized, path):
             sys.exit(f"Error: path for native local PV {name} overlaps PV {other_name}.")
-print("\t".join((*fields, values[0], path, pv.get("status", {}).get("phase", "unknown"), marker)))
-' "$1" "${KUBETON_NATIVE_LOCAL_PV_ROOT:-/var/lib/kubeton/local-pv}"
+if operation == "reset":
+    print("\t".join((*fields, values[0], path, phase, marker)))
+else:
+    print("\t".join((*[field or "-" for field in fields], values[0], path,
+                    "deleting" if deleting else "live",
+                    json.dumps(finalizers, separators=(",", ":")))))
+' "$1" "${KUBETON_NATIVE_LOCAL_PV_ROOT:-/var/lib/kubeton/local-pv}" "$2"
+}
+
+native_local_pv_reset_fields() {
+  native_local_pv_fields "$1" reset
+}
+
+native_local_pv_patch_finalizers() {
+  local pv="$1" version="$2" finalizers="$3" operation="$4" patch
+  patch="$(python3 -c '
+import json, sys
+version, finalizers, operation = sys.argv[1:]
+finalizers = json.loads(finalizers)
+cleanup_finalizer = "ton-k8s-operator.neodix42.io/native-local-pv-cleanup"
+if operation == "add" and cleanup_finalizer not in finalizers:
+    finalizers.append(cleanup_finalizer)
+if operation == "remove":
+    finalizers.remove(cleanup_finalizer)
+print(json.dumps([
+    {"op": "test", "path": "/metadata/resourceVersion", "value": version},
+    {"op": "add", "path": "/metadata/finalizers", "value": finalizers},
+]))
+' "$version" "$finalizers" "$operation")" || return 1
+  kubectl patch pv "$pv" --type=json -p "$patch" -o jsonpath='{.metadata.resourceVersion}'
+}
+
+delete_native_local_resource() {
+  local api_path="$1" uid="$2" version="$3"
+  printf '{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"%s","resourceVersion":"%s"}}' "$uid" "$version" \
+    | kubectl delete --raw "$api_path" -f - >/dev/null
+}
+
+native_local_pv_cleanup_claim_version() {
+  local pv="$1" claim_ns="$2" claim_name="$3" claim_uid="$4"
+  local object fallback=false
+  verify_no_pod_references_for_pvc "$claim_ns" "$claim_name" || return 1
+  object="$(kubectl -n "$claim_ns" get pvc "$claim_name" --ignore-not-found -o json)" || return 1
+  [[ -n "$object" ]] || return 0
+  if pvc_is_configured_ton_claim_template "$claim_ns" "$claim_name"; then
+    fallback=true
+  fi
+  python3 -c '
+import json, re, sys
+pv, claim_uid, fallback = sys.argv[1:]
+pvc = json.load(sys.stdin)
+metadata, spec = pvc["metadata"], pvc["spec"]
+labels = metadata.get("labels", {})
+manager, app = labels.get("app.kubernetes.io/managed-by"), labels.get("app.kubernetes.io/name")
+version = metadata.get("resourceVersion", "")
+owned = manager == "ton-k8s-operator" and app == "ton-node"
+legacy = fallback == "true" and manager in (None, "kubeton", "ton-k8s-operator") and app in (None, "ton-node")
+if (not (owned or legacy) or metadata.get("uid") != claim_uid or spec.get("volumeName") != pv
+        or spec.get("storageClassName") != "local-path"
+        or metadata.get("annotations", {}).get("helm.sh/resource-policy") == "keep"
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", version)):
+    sys.exit(f"Error: refusing native local PV {pv} cleanup: live PVC does not match its TON claim.")
+print(version)
+' "$pv" "$claim_uid" "$fallback" <<<"$object"
+}
+
+cleanup_native_local_pvs() {
+  local identity='ton-k8s-operator.neodix42.io/native-local-pv'
+  local names inventory fields pv uid version claim_uid ns pvc node hostname path state finalizers
+  local claim_version candidate row pv_claims rc=0
+  local -a deleting_rows=() host_rows=() empty_patterns=()
+  local -A expected=() live_claim_pvs=()
+
+  names="$(kubectl get pv -l "${identity}=true" -o name)" || return 1
+  [[ -n "$names" ]] || return 0
+  if ! is_true "$KUBETON_LOCAL_PATH_CLEANUP"; then
+    echo "Error: native local PV cleanup is disabled. Enable KUBETON_LOCAL_PATH_CLEANUP to remove this storage." >&2
+    return 1
+  fi
+  inventory="$(kubectl get pv -o json)" || return 1
+  while IFS= read -r candidate; do
+    pv="${candidate#persistentvolume/}"
+    if ! fields="$(native_local_pv_fields "$pv" cleanup <<<"$inventory")"; then
+      rc=1
+      continue
+    fi
+    IFS=$'\t' read -r uid version claim_uid ns pvc node hostname path state finalizers <<<"$fields"
+    if [[ "$(resolve_node_name_for_hostname_value "$hostname")" != "$node" ]]; then
+      echo "Error: cannot prove the owning node for native local PV ${pv}." >&2
+      rc=1
+      continue
+    fi
+    claim_version=""
+    if [[ "$claim_uid" != - ]] && ! claim_version="$(native_local_pv_cleanup_claim_version "$pv" "$ns" "$pvc" "$claim_uid")"; then
+      rc=1
+      continue
+    fi
+    if [[ "$state" != deleting ]]; then
+      # Start deletion before scrubbing so Kubernetes will not offer an
+      # available PV to a new claim. Keep the PV as a durable cleanup record.
+      if ! version="$(native_local_pv_patch_finalizers "$pv" "$version" "$finalizers" add)" ||
+         ! delete_native_local_resource "/api/v1/persistentvolumes/${pv}" "$uid" "$version"; then
+        rc=1
+        continue
+      fi
+    fi
+    if [[ -n "$claim_version" ]]; then
+      if ! delete_native_local_resource "/api/v1/namespaces/${ns}/persistentvolumeclaims/${pvc}" "$claim_uid" "$claim_version" ||
+         ! wait_pvc_gone "$ns" "$pvc" 120; then
+        rc=1
+        continue
+      fi
+    fi
+    expected["$pv"]="$uid"$'\t'"$claim_uid"$'\t'"$ns"$'\t'"$pvc"$'\t'"$node"$'\t'"$hostname"$'\t'"$path"
+    deleting_rows+=("$pv")
+  done <<<"$names"
+  [[ ${#deleting_rows[@]} -gt 0 ]] || return "$rc"
+
+  pv_claims="$(kubectl get pvc -A -o jsonpath='{range .items[*]}{.spec.volumeName}{"\n"}{end}')" || return 1
+  while IFS= read -r pv; do
+    [[ -n "$pv" ]] && live_claim_pvs["$pv"]=true
+  done <<<"$pv_claims"
+  inventory="$(kubectl get pv -o json)" || return 1
+  for pv in "${deleting_rows[@]}"; do
+    if ! fields="$(native_local_pv_fields "$pv" cleanup <<<"$inventory")"; then
+      rc=1
+      continue
+    fi
+    IFS=$'\t' read -r uid version claim_uid ns pvc node hostname path state finalizers <<<"$fields"
+    row="$uid"$'\t'"$claim_uid"$'\t'"$ns"$'\t'"$pvc"$'\t'"$node"$'\t'"$hostname"$'\t'"$path"
+    if [[ "$state" != deleting || "$row" != "${expected[$pv]}" || -n "${live_claim_pvs[$pv]:-}" ||
+          "$(resolve_node_name_for_hostname_value "$hostname")" != "$node" ]]; then
+      echo "Error: native local PV ${pv} acquired a claim or changed during cleanup." >&2
+      rc=1
+      continue
+    fi
+    if [[ "$claim_uid" != - ]] && ! recorded_pvc_is_absent_and_unmounted "$ns/$pvc" "$claim_uid"; then
+      rc=1
+      continue
+    fi
+    host_rows+=("$node"$'\t'"$path"$'\t'"$pv"$'\t'"$ns/$pvc"$'\t'"$uid"$'\t'"$claim_uid"$'\t'native)
+  done
+  cleanup_local_path_provisioner_data host_rows empty_patterns uninstall || return 1
+
+  # The PV protection controller may have updated finalizers during the
+  # scrub. Recheck identities and preserve every remaining foreign finalizer.
+  inventory="$(kubectl get pv -o json)" || return 1
+  for row in "${host_rows[@]}"; do
+    IFS=$'\t' read -r _ _ pv _ <<<"$row"
+    fields="$(native_local_pv_fields "$pv" cleanup <<<"$inventory")" || { rc=1; continue; }
+    IFS=$'\t' read -r uid version claim_uid ns pvc node hostname path state finalizers <<<"$fields"
+    row="$uid"$'\t'"$claim_uid"$'\t'"$ns"$'\t'"$pvc"$'\t'"$node"$'\t'"$hostname"$'\t'"$path"
+    if [[ "$state" != deleting || "$row" != "${expected[$pv]}" ]]; then
+      echo "Error: identity changed for native local PV ${pv} after host cleanup." >&2
+      rc=1
+      continue
+    fi
+    if [[ "$claim_uid" != - ]]; then
+      if ! recorded_pvc_is_absent_and_unmounted "$ns/$pvc" "$claim_uid" ||
+         ! forget_native_local_pv_cleanup_record "$pv" "$uid" "$ns/$pvc" "$claim_uid"; then
+        rc=1
+        continue
+      fi
+    fi
+    native_local_pv_patch_finalizers "$pv" "$version" "$finalizers" remove >/dev/null || { rc=1; continue; }
+    wait_pv_gone "$pv" 120 || rc=1
+  done
+  return "$rc"
+}
+
+cleanup_native_local_storage_class() {
+  local object fields uid version consumers
+  object="$(kubectl get storageclass local-path --ignore-not-found -o json)" || return 1
+  [[ -n "$object" ]] || return 0
+  fields="$(python3 -c '
+import json, re, sys
+sc = json.load(sys.stdin)
+metadata = sc["metadata"]
+labels = metadata.get("labels", {})
+if (labels.get("app.kubernetes.io/managed-by") == "kubeton"
+        and labels.get("ton-k8s-operator.neodix42.io/native-local-pv") == "true"):
+    fields = [metadata.get(key, "") for key in ("uid", "resourceVersion")]
+    if (sc.get("provisioner") != "kubernetes.io/no-provisioner"
+            or sc.get("reclaimPolicy") != "Retain" or sc.get("volumeBindingMode") != "WaitForFirstConsumer"
+            or metadata.get("annotations", {}).get("helm.sh/resource-policy") == "keep"
+            or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", field) for field in fields)):
+        sys.exit("Error: StorageClass local-path does not match the kubeton native local storage plan.")
+    print("\t".join(fields))
+' <<<"$object")" || return 1
+  [[ -n "$fields" ]] || return 0
+  IFS=$'\t' read -r uid version <<<"$fields"
+  consumers="$(kubectl get pv,pvc -A -o jsonpath='{range .items[*]}{.spec.storageClassName}{"\n"}{end}')" || return 1
+  if [[ $'\n'"${consumers}"$'\n' == *$'\n'local-path$'\n'* ]]; then
+    echo "Error: retaining kubeton native StorageClass local-path because it still has PVs or PVCs." >&2
+    return 1
+  fi
+  delete_native_local_resource '/apis/storage.k8s.io/v1/storageclasses/local-path' "$uid" "$version"
 }
 
 scrub_native_local_pv() {
@@ -15778,24 +16182,11 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
+$(native_local_host_path_guard_script | sed 's/^/              /')
               target="/host\$1"
-              if [ ! -d "\$target" ] || [ "\$(readlink -f -- "\$target")" != "\$target" ]; then
-                echo "Expected a real directory at \$target" >&2
-                exit 1
-              fi
+              verify_native_local_host_path "\$target"
               cd "\$target"
               [ "\$(pwd -P)" = "\$target" ]
-              # Refuse mount points and submounts, including same-device bind mounts.
-              TARGET="\$target" awk '
-                BEGIN {
-                  path = ENVIRON["TARGET"]
-                  for (i = 1; i <= length(path); i++) {
-                    c = substr(path, i, 1)
-                    target = target (c == " " ? sprintf("%c040", 92) : (c == sprintf("%c", 92) ? sprintf("%c134", 92) : c))
-                  }
-                }
-                \$5 == target || index(\$5, target "/") == 1 { exit 1 }
-              ' /proc/self/mountinfo || { echo "Cannot safely clear mounted path \$target" >&2; exit 1; }
               find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
               remaining=\$(find . -mindepth 1 -maxdepth 1 -print -quit)
               [ -z "\$remaining" ]
@@ -22012,6 +22403,28 @@ cleanup_kubeton_managed_labeled_resources() {
   delete_labeled_resources_all_namespaces 'app.kubernetes.io/managed-by=kubeton' "uninstall"
 }
 
+cleanup_kubeton_prerequisite_node_labels() {
+  local key='ton.ton.org/kubeton-prereq'
+  local rows node version rc=0
+
+  # The default key is reserved for kubeton. Custom selector keys can be
+  # shared with other workloads and have no recorded ownership.
+  [[ "$KUBETON_NODE_PREREQ_LABEL_KEY" == "$key" ]] || return 0
+  if ! rows="$(kubectl get nodes -l "$key=$KUBETON_NODE_PREREQ_LABEL_VALUE" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.resourceVersion}{"\n"}{end}')"; then
+    echo "Error: cannot inspect kubeton prerequisite node labels for cleanup." >&2
+    return 1
+  fi
+  while IFS=$'\t' read -r node version; do
+    [[ -n "$node" ]] || continue
+    if [[ -z "$version" ]] || ! kubectl label node "$node" "$key-" --resource-version="$version" >/dev/null; then
+      echo "Error: could not remove kubeton prerequisite label from node ${node}." >&2
+      rc=1
+    fi
+  done <<<"$rows"
+  return "$rc"
+}
+
 cleanup_victoria_metrics_operator_policy() {
   local ns="$1" name="$2" component="$3" proof
   proof="$(kubectl -n "$ns" get networkpolicy "$name" --ignore-not-found \
@@ -22054,6 +22467,11 @@ cleanup_victoria_metrics_operator() {
   cleanup_victoria_metrics_operator_policy "$ns" vm-allow-metrics-traffic test || rc=1
   cleanup_victoria_metrics_operator_policy "$ns" vm-allow-webhook-traffic vm-operator || rc=1
   (( rc == 0 )) || return "$rc"
+  # The upstream operator creates this unlabelled leader-election lease.
+  # Delete it after its workloads stop, while the installation record still
+  # identifies the operator namespace.
+  kubectl -n "$ns" delete lease.coordination.k8s.io 57410f0d.victoriametrics.com \
+    --ignore-not-found --wait=true --timeout=60s >/dev/null || return 1
   if (( shared_operator == 1 )); then
     echo "[uninstall] Retaining shared VictoriaMetrics cluster RBAC and CRDs: another operator installation remains."
     return 0
@@ -22201,6 +22619,7 @@ cleanup_victoria_logs_resources() {
   local -a single_release_rows=()
   local -a collector_release_rows=()
   local -a pvc_rows=()
+  local -a logs_claim_scope=()
 
   ns="$(victoria_logs_namespace)"
   state_ns="$OP_NAMESPACE"
@@ -22286,6 +22705,7 @@ cleanup_victoria_logs_resources() {
     release_name="$(trim_whitespace "$release_name")"
     [[ -z "$ns" || -z "$release_name" ]] && continue
     service_name="$(victoria_logs_service_name "$release_name")"
+    logs_claim_scope+=("${ns}/server-volume-${service_name}-*")
     kubectl -n "$ns" delete statefulset,service,configmap,secret -l "app.kubernetes.io/name=victoria-logs-single,app.kubernetes.io/instance=${release_name}" --ignore-not-found --wait=false >/dev/null 2>&1 || true
     collect_pvc_rows_by_prefix "server-volume-${service_name}-" pvc_rows \
       "app.kubernetes.io/name=victoria-logs-single,app.kubernetes.io/instance=${release_name}" true \
@@ -22321,7 +22741,7 @@ cleanup_victoria_logs_resources() {
   done
 
   if (( all_backends_gone == 1 )); then
-    delete_pvc_rows_and_backing_volumes pvc_rows "uninstall" || storage_cleanup_complete=0
+    delete_pvc_rows_and_backing_volumes pvc_rows "uninstall" false "" logs_claim_scope || storage_cleanup_complete=0
   else
     storage_cleanup_complete=0
   fi
@@ -22406,7 +22826,7 @@ cleanup_victoria_metrics_resources() {
   local ns operator_ns stack_name state_ns state_name state_rows resources resource row component pvc pvc_inventory pv
   local rc=0 state_selector='app.kubernetes.io/name=kubeton-victoria-metrics,app.kubernetes.io/managed-by=kubeton'
   local selector='app.kubernetes.io/part-of=kubeton-victoria-metrics,app.kubernetes.io/managed-by=kubeton'
-  local -a stacks=() operators=() namespaces=() vm_pvc_rows=() vm_exact_rows=() vm_pv_rows=()
+  local -a stacks=() operators=() namespaces=() vm_pvc_rows=() vm_exact_rows=() vm_pv_rows=() vm_claim_scope=()
 
   # Inventory all recorded installations before deleting any ledger. Current
   # environment defaults may differ from a previous invocation's namespaces.
@@ -22452,6 +22872,7 @@ cleanup_victoria_metrics_resources() {
   echo "[uninstall] Deleting kubeton-managed VictoriaMetrics resources ..."
   for row in "${stacks[@]}"; do
     IFS=$'\t' read -r ns stack_name <<<"$row"
+    vm_claim_scope+=("${ns}/vmsingle-${stack_name}")
     if pvc_inventory="$(kubectl -n "$ns" get pvc -l "app.kubernetes.io/name=vmsingle,app.kubernetes.io/instance=${stack_name}" \
         -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')"; then
       while IFS= read -r pvc; do
@@ -22488,7 +22909,7 @@ cleanup_victoria_metrics_resources() {
     done
   done
   if (( rc == 0 )); then
-    delete_pvc_rows_and_backing_volumes vm_pvc_rows "uninstall" || rc=1
+    delete_pvc_rows_and_backing_volumes vm_pvc_rows "uninstall" false "" vm_claim_scope || rc=1
   fi
   if (( ${#stacks[@]} == 0 && ${#operators[@]} == 0 )); then
     # Older teardown code could erase all ownership records before removing
@@ -22909,10 +23330,35 @@ verify_uninstall_leftovers() {
   return 1
 }
 
+cleanup_uninstall_ton_storage() {
+  local sts_rows_name="$1" shutdown_complete="$2" rc=0
+  if [[ "$shutdown_complete" == true ]]; then
+    cleanup_native_local_pvs || rc=1
+  fi
+  delete_ton_pvcs_for_statefulsets "$sts_rows_name" "uninstall" || rc=1
+  return "$rc"
+}
+
+cleanup_uninstall_storage_classes() {
+  local rc=0
+  cleanup_native_local_storage_class || rc=1
+  cleanup_encrypted_storage_class || rc=1
+  return "$rc"
+}
+
+cleanup_uninstall_remaining_resources() {
+  local shutdown_complete="$1" rc=0
+  if [[ "$shutdown_complete" == true ]]; then
+    cleanup_kubeton_prerequisite_node_labels || rc=1
+  fi
+  cleanup_kubeton_managed_labeled_resources || rc=1
+  return "$rc"
+}
+
 run_uninstall_core() {
   local -a uninstall_sts_rows=()
   local -a uninstall_failures=()
-  local item sts_inventory
+  local item sts_inventory shutdown_complete=false
 
   KUBETON_RETAIN_VICTORIA_LOGS_GUARDS=0
   KUBETON_RETAIN_VICTORIA_METRICS_STATE=0
@@ -22928,9 +23374,12 @@ run_uninstall_core() {
 
   run_uninstall_step uninstall_failures "Step 1/10: stopping TON resources and waiting for pods to terminate ..." \
     stop_ton_for_destructive_cleanup uninstall_sts_rows
+  if (( ${#uninstall_failures[@]} == 0 )); then
+    shutdown_complete=true
+  fi
 
   run_uninstall_step uninstall_failures "Step 2/10: deleting TON PVCs and backing storage ..." \
-    delete_ton_pvcs_for_statefulsets uninstall_sts_rows "uninstall"
+    cleanup_uninstall_ton_storage uninstall_sts_rows "$shutdown_complete"
 
   run_uninstall_step uninstall_failures "Step 3/10: cleaning leftover kubectl debug pods ..." \
     cleanup_kubectl_debug_pods
@@ -22944,17 +23393,17 @@ run_uninstall_core() {
   run_uninstall_step uninstall_failures "Step 6/10: uninstalling Vault release ${VAULT_RELEASE_NAME} ..." \
     cleanup_vault_release
 
-  run_uninstall_step uninstall_failures "Step 7/10: deleting StorageClass ${ENCRYPTED_SC_NAME} ..." \
-    cleanup_encrypted_storage_class
-
-  run_uninstall_step uninstall_failures "Step 8/10: retrying any recorded TON PVC and backing-storage cleanup ..." \
+  run_uninstall_step uninstall_failures "Step 7/10: retrying any recorded PVC and backing-storage cleanup ..." \
     delete_stale_ton_pvcs_without_fleet "uninstall" true
+
+  run_uninstall_step uninstall_failures "Step 8/10: deleting kubeton storage classes ..." \
+    cleanup_uninstall_storage_classes
 
   run_uninstall_step uninstall_failures "Step 9/10: uninstalling Longhorn release ${LONGHORN_RELEASE_NAME} ..." \
     cleanup_longhorn_release
 
   run_uninstall_step uninstall_failures "Step 10/10: final kubeton-managed resource sweep ..." \
-    cleanup_kubeton_managed_labeled_resources
+    cleanup_uninstall_remaining_resources "$shutdown_complete"
 
   cleanup_kubectl_debug_pods "uninstall" || true
 
@@ -22990,14 +23439,14 @@ run_uninstall() {
   local uninstall_storage_deferred=false
   require_bin helm
   require_bin kubectl
-  confirm_or_exit "WARNING: This will stop/delete TON pods and PVCs, purge known backing storage, remove kubeton-managed observability/VictoriaLogs/wallet/debug resources, uninstall operator, uninstall Longhorn release ${LONGHORN_RELEASE_NAME}, uninstall Vault release ${VAULT_RELEASE_NAME}, and delete StorageClass ${ENCRYPTED_SC_NAME}. TonNode CRD is kept. kubeton will continue cleanup after step errors and report any leftovers to rerun uninstall for. Continue?"
+  confirm_or_exit "WARNING: This will stop/delete TON pods and PVCs, purge known backing storage including kubeton-created native local-path volumes, remove kubeton-managed observability/VictoriaLogs/wallet/debug resources, uninstall operator, uninstall Longhorn release ${LONGHORN_RELEASE_NAME}, uninstall Vault release ${VAULT_RELEASE_NAME}, and delete unused kubeton storage classes. TonNode CRD is kept. kubeton will continue cleanup after step errors and report any leftovers to rerun uninstall for. Continue?"
   run_uninstall_core
 }
 
 run_purge() {
   require_bin helm
   require_bin kubectl
-  confirm_or_exit "DANGER: purge runs full uninstall (including kubeton-managed Prometheus/Grafana/VictoriaMetrics/VictoriaLogs cleanup) and deletes verified retained TON recovery volumes belonging to the configured fleet, plus CRD tonnodes.ton.ton.org (cluster-scoped). This is separated from uninstall to avoid accidental cluster-wide CRD removal. Continue?"
+  confirm_or_exit "DANGER: purge runs full uninstall, including kubeton-created native local-path volumes and managed observability. It also deletes verified retained TON recovery volumes belonging to the configured fleet and the cluster-scoped CRD tonnodes.ton.ton.org. Continue?"
   # Dynamic local scope ends on every return; later uninstall/drop cannot
   # inherit permission to remove retained recovery copies.
   local KUBETON_RETAIN_PURGE_CONFIRMED=true

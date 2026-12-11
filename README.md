@@ -9,8 +9,8 @@ Download a pinned release bundle to your administration machine for your
 existing production Kubernetes cluster:
 
 ```bash
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.29/install.sh" | bash
-cd ./ton-k8s-operator-0.5.29
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.30/install.sh" | bash
+cd ./ton-k8s-operator-0.5.30
 ./kubeton
 ```
 
@@ -332,7 +332,7 @@ After installing the [prerequisites](#prerequisites), including **Helm 3**,
 download a pinned release bundle to the administration machine:
 
 ```bash
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.29/install.sh" | bash
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.30/install.sh" | bash
 ```
 
 The script:
@@ -353,7 +353,7 @@ The extracted chart already includes:
 Then follow:
 
 ```bash
-cd ./ton-k8s-operator-0.5.29
+cd ./ton-k8s-operator-0.5.30
 
 # review defaults
 ls -1 values.yaml operator-values.yaml tonnode-values.yaml kubeton
@@ -521,6 +521,12 @@ at the volume paths. It uses `/var/lib/kubeton/local-pv` by default, or the
 absolute path in `KUBETON_NATIVE_LOCAL_PV_ROOT` on each node. The volumes use
 `Retain` and `WaitForFirstConsumer`. This prepares the TON data claims. The
 encrypted key-bundle StorageClass remains a separate prerequisite.
+
+Both `kubeton uninstall` and `kubeton purge` remove the native PVs created by
+this setup, including unused slots, and their verified per-volume directories.
+They remove the managed `local-path` StorageClass once no PV or PVC uses it.
+If you configured a custom `KUBETON_NATIVE_LOCAL_PV_ROOT`, use the same value
+during teardown so kubeton can verify the paths.
 
 With the defaults,
 each TON replica requests `760Gi` of data PVC capacity:
@@ -1285,8 +1291,9 @@ When retrying removal of an older fleet, keep `TON_VALUES_FILE` pointed at its
 original namespace/name settings. Cleanup also discovers remaining dynamic,
 `Delete`-policy TON PVs whose PVCs were already removed by an earlier teardown,
 including higher replica ordinals. It records verified PV/claim UIDs and
-Longhorn volume identity before removing supported backing storage; retained,
-static, mounted, rebound or unrelated volumes remain protected. Missing
+Longhorn volume identity before removing supported backing storage. Ordinary
+uninstall preserves retained recovery copies and static volumes from other
+provisioning flows. Mounted, rebound or unrelated volumes remain protected. Missing
 TonNode CRDs and non-deployed Helm history are handled as partial-cleanup
 state, without requiring the operator to be reinstalled.
 
@@ -1886,8 +1893,8 @@ kubectl config current-context
 kubectl get nodes -o wide
 kubectl get storageclass
 
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.29/install.sh" | bash
-cd ton-k8s-operator-0.5.29
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.30/install.sh" | bash
+cd ton-k8s-operator-0.5.30
 ```
 
 Review `operator-values.yaml` and `tonnode-values.yaml` before installing.
@@ -2471,7 +2478,7 @@ Use the dedicated scripts to update the operator release or an individual runtim
 
 ```bash
 # A) Update the operator and chart versions
-./upgrade-ton-operator.sh 0.5.29
+./upgrade-ton-operator.sh 0.5.30
 
 # B) Update the MyTonCtrl image pin
 ./upgrade-mytonctrl-only.sh "v1.0.0@sha256:${MYTONCTRL_DIGEST}"
@@ -2513,7 +2520,7 @@ For an operator/chart release, commit and push the versioned changes:
 ```bash
 # commit + push to main
 git add .
-git commit -m "release: 0.5.29"
+git commit -m "release: 0.5.30"
 git push origin main
 ```
 
@@ -2532,8 +2539,8 @@ Cluster upgrade workflow:
 
 ```bash
 # fetch new release installer and chart
-wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.29/install.sh" | bash
-cd ./ton-k8s-operator-0.5.29
+wget -qO- "https://github.com/neodix42/ton-k8s-operator/releases/download/0.5.30/install.sh" | bash
+cd ./ton-k8s-operator-0.5.30
 
 # review values before upgrade
 cat operator-values.yaml
@@ -2899,7 +2906,7 @@ Restore prerequisites:
 - `kubeton uninstall` removes TON resources/PVCs, verified local-path backing directories, supported CSI/Longhorn backing volumes, managed Prometheus/Grafana/VictoriaMetrics/VictoriaLogs resources, helpers and operator resources. It also removes eligible Vault/Longhorn releases, their generated cluster resources and namespaces, and the unused `encrypted-sc` StorageClass. Shared or still-used infrastructure is preserved and reported; the TonNode CRD is kept.
 - for an explicit `kubeton uninstall` or `kubeton drop`, legacy TON claim-template names are also recognized when their ownership labels are missing. This covers all per-ordinal claims, including `mytoncore-...`, so a partial `mytoncore.db` cannot survive a successful cleanup merely because it was created by an older controller. The fallback is limited to an exact configured or captured TON StatefulSet claim-template identity; it does not delete PVCs merely because they share a prefix.
 - before deleting a PVC, `kubeton` stores the bound PV/PVC UIDs; local-path host paths and Longhorn CSI volume handles are recorded as well. A later `./kubeton uninstall` can therefore retry storage cleanup even after Kubernetes has deleted the PVC object.
-- if Kubernetes is still terminating resources or a cleanup step errors, `kubeton uninstall` continues with the remaining steps, reports leftovers, and exits non-zero rather than claiming completion while a cleanup ledger remains. Ordinary `uninstall` and `drop` preserve `Retain` storage. Static or unverifiable backing storage also remains protected. Rerun the command after resolving the reported issue.
+- if Kubernetes is still terminating resources or a cleanup step errors, `kubeton uninstall` continues with the remaining steps, reports leftovers, and exits non-zero rather than claiming completion while a cleanup ledger remains. Both `uninstall` and `purge` remove verified native local-path PVs created by kubeton. Ordinary `uninstall` and `drop` preserve other `Retain` storage. Rerun the command after resolving the reported issue.
 - VictoriaMetrics cleanup uses recorded stack/operator identities across namespaces, removes their generated child workloads and RBAC, and retains its ledger after a failed deletion. Its shared operators/CRDs and non-empty shared namespaces are preserved. Vault namespace ownership, Longhorn PVC/PV/backend users and encrypted StorageClass users are checked before removing those dependencies.
 - Longhorn cleanup runs the chart's uninstall hook first, then removes residual Longhorn resources, cluster-scoped CRDs/RBAC/StorageClasses/CSI configuration/webhooks, and the namespace. Generated workloads such as engine-image pods can lack Helm labels; their same-namespace owner references are verified against the parents' exact UIDs. Deleting only `longhorn-system` does not remove cluster-scoped resources. If another workload or volume still uses Longhorn, cleanup reports it and preserves the installation.
 - Uninstall and purge print elapsed time for each cleanup step. Namespace deletion polls every `2s`, prints progress about every `10s`, and reports active namespace conditions such as failed API discovery, remaining content, or finalizers. These namespace API requests use `STATUS_EXEC_TIMEOUT` (default `20s`). `NAMESPACE_DELETE_PROGRESS_TIMEOUT` (default `60` seconds) controls each namespace wait, with up to three verified cleanup retries. Helm uninstall has a separate `HELM_UNINSTALL_CMD_TIMEOUT` (default `900s`) for each ordinary and `--no-hooks` attempt. These are maximum waits; successful operations return immediately. Storage ownership checks and Kubernetes/controller cleanup can add time; a quiet namespace wait does not prove that all resources are gone.
