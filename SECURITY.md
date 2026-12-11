@@ -104,6 +104,13 @@ retains the image's sudo-based supervisor access for compatibility.
 The main container drops `NET_RAW`. The upstream `ping` executable requires
 that capability, so ping-based latency samples may be unavailable.
 
+The opt-in verified MyTonCtrl runtime uses UID/GID 1000 in the main container
+with all capabilities dropped and privilege escalation disabled. Its ownership
+init uses scoped capabilities to prepare storage. In encrypted mode, bundle
+access is limited to the init and key-management helpers. The exporter and runtime
+both verify the configured artifact digest, and the main container mounts the
+validated artifact source read-only.
+
 A compromised runtime can still read the wallet keys it uses locally. Keeping
 those keys outside the runtime requires a separate signer or signing hardware
 that holds the keys and enforces signing policy.

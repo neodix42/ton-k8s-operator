@@ -121,7 +121,8 @@ MIGRATION_PENDING=false
 for source_name in controller keys db/keyring; do
   [ ! -L "$MIGRATION_SOURCE/$source_name" ] || { echo "Unsafe legacy secret path; original data preserved" >&2; exit 1; }
 done
-if [ -d "$MIGRATION_SOURCE/controller" ] && [ -n "$(find "$MIGRATION_SOURCE/controller" -mindepth 1 -print -quit)" ]; then
+if [ -d "$MIGRATION_SOURCE/controller" ] && [ -n "$(find "$MIGRATION_SOURCE/controller" -mindepth 1 -maxdepth 1 \
+    ! \( -type f -empty \( -name .ownership-1000 -o -name .container.lock \) \) -print -quit)" ]; then
   MIGRATION_PENDING=true
 fi
 for source_name in keys db/keyring; do

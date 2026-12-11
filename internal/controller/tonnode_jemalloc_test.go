@@ -134,6 +134,23 @@ func TestJemallocEnabledPreservesLaunchAndOtherContainers(t *testing.T) {
 	}
 }
 
+func TestJemallocVerifiesArtifactsForUnprivilegedRuntime(t *testing.T) {
+	node := jemallocTestNode(false, false, nil)
+	node.Spec.Image += "@sha256:" + strings.Repeat("a", 64)
+	node.Spec.TonImage += "@sha256:" + strings.Repeat("b", 64)
+	node.Spec.Env = append(node.Spec.Env, corev1.EnvVar{Name: tonArtifactsDigestEnv, Value: strings.Repeat("c", 64)})
+	node.Spec.Debug.Jemalloc = &tonv1alpha1.TonNodeJemallocSpec{Enabled: true}
+	if message := validateRuntimeSpec(node); message != "" {
+		t.Fatal(message)
+	}
+	pod := (&TonNodeReconciler{}).desiredPodTemplate(node, labelsForTonNode(node), corev1.EnvVar{}, nil)
+	main := pod.Spec.Containers[0]
+	want := []string{"--sample-log2", "19", "--interval-log2", "34", "--max-profiles", "8", "--verify-artifacts", "--"}
+	if len(main.Args) < len(want) || !reflect.DeepEqual(main.Args[:len(want)], want) {
+		t.Fatalf("verified profiling flags = %q, want prefix %q", main.Args, want)
+	}
+}
+
 func TestJemallocSpecValidation(t *testing.T) {
 	for _, check := range []struct {
 		name string

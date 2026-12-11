@@ -130,6 +130,75 @@ func TestRuntimePodSecurityContexts(t *testing.T) {
 	}
 }
 
+func TestVerifiedRuntimePod(t *testing.T) {
+	node := &tonv1alpha1.TonNode{Spec: tonv1alpha1.TonNodeSpec{
+		Image:         "ghcr.io/example/mytonctrl@sha256:" + strings.Repeat("a", 64),
+		TonImage:      chartTonImage,
+		Env:           []corev1.EnvVar{{Name: tonArtifactsDigestEnv, Value: "sha256:" + strings.Repeat("b", 64)}},
+		ConfigRef:     &corev1.LocalObjectReference{Name: "node-config"},
+		KeyManagement: &tonv1alpha1.TonNodeKeyManagementSpec{Enabled: true},
+	}}
+	if message := validateRuntimeSpec(node); message != "" {
+		t.Fatal(message)
+	}
+	pod := (&TonNodeReconciler{}).desiredPodTemplate(node, nil, corev1.EnvVar{}, nil).Spec
+	main := pod.Containers[0]
+	context := main.SecurityContext
+	if ptr.Deref(context.RunAsUser, -1) != validatorUID || ptr.Deref(context.RunAsGroup, -1) != validatorUID ||
+		!ptr.Deref(context.RunAsNonRoot, false) || ptr.Deref(context.AllowPrivilegeEscalation, true) ||
+		len(context.Capabilities.Add) != 0 || !slices.Equal(context.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+		t.Fatalf("verified main container must run without root privileges: %+v", context)
+	}
+	if !runtimeMountByName(t, main, tonArtifactsVolume).ReadOnly {
+		t.Fatal("verified TON artifacts must be mounted read-only")
+	}
+	for _, mount := range main.VolumeMounts {
+		if mount.Name == keyBundleClaim {
+			t.Fatal("verified main container must not mount the encrypted bundle PVC")
+		}
+	}
+	ownership := pod.InitContainers[len(pod.InitContainers)-1]
+	if ownership.Name != runtimeOwnershipName || runtimeMountByName(t, ownership, tonWorkClaimName).MountPath != "/var/ton-work" {
+		t.Fatal("ownership init must run after restore and mount the work PVC at /var/ton-work")
+	}
+	for _, name := range []string{controllerTmpfsVolume, keysTmpfsVolume, walletsTmpfsVolume, keyringTmpfsVolume, secretScratchVolume, runtimeRunVolume} {
+		if path := runtimeMountByName(t, ownership, name).MountPath; !strings.HasPrefix(path, "/mnt/runtime/") {
+			t.Errorf("%s must not hide the work PVC during migration: %s", name, path)
+		}
+	}
+	for _, init := range pod.InitContainers {
+		if ptr.Deref(init.SecurityContext.RunAsUser, -1) != 0 || ptr.Deref(init.SecurityContext.RunAsGroup, -1) != 0 {
+			t.Errorf("%s must explicitly select its helper UID/GID", init.Name)
+		}
+		if init.Name == tonBinariesInitName || init.Name == restoreBootstrapName {
+			for _, name := range []string{tonArtifactsDigestEnv, tonImageRefEnv, tonArtifactsDirEnv} {
+				if envVarValueByName(init.Env, name) != envVarValueByName(main.Env, name) {
+					t.Errorf("%s and main must agree on %s", init.Name, name)
+				}
+			}
+		}
+		if init.Name == restoreBootstrapName && runtimeMountByName(t, init, keyBundleClaim).ReadOnly {
+			t.Fatal("restore bootstrap needs to commit its request on the bundle PVC")
+		}
+	}
+	backup := pod.Containers[1]
+	if ptr.Deref(backup.SecurityContext.RunAsUser, -1) != 0 || envVarValueByName(backup.Env, rootlessRuntimeEnv) != rootlessRuntimeValue {
+		t.Fatal("key backup must retain scoped root access and share checkpoints with UID 1000")
+	}
+	if backup.ReadinessProbe == nil || !strings.Contains(backup.ReadinessProbe.Exec.Command[2], keyBundleMountPath) {
+		t.Fatal("verified Pod readiness must still require an encrypted key bundle")
+	}
+	node.Spec.Env[0].ValueFrom = &corev1.EnvVarSource{}
+	if message := validateRuntimeSpec(node); !strings.Contains(message, "literal") {
+		t.Errorf("dynamic artifact approvals must be rejected: %s", message)
+	}
+	node.Spec.Env[0].ValueFrom = nil
+	node.Spec.TonImage = "ton:dev"
+	if message := validateRuntimeSpec(node); !strings.Contains(message, "spec.tonImage") {
+		t.Errorf("mutable TON images must be rejected: %s", message)
+	}
+}
+
 func TestRuntimeEscalationPreservesCustomControllerUser(t *testing.T) {
 	for _, test := range []struct {
 		name       string

@@ -35,6 +35,10 @@ def fixtures():
                                   {"name": "key-restore", "image": "alpine:fixture"},
                                   {"name": "restore-node-bootstrap", "image": template["containers"][0]["image"],
                                    "command": ["/opt/mytonctrl/venv/bin/python", "-c", "previous runtime helper", "restore-bootstrap"]}]
+    bootstrap = template["initContainers"][-1]
+    bootstrap.update({key: template["containers"][0][key] for key in
+                      ("imagePullPolicy", "env", "envFrom", "resources", "volumeMounts")})
+    bootstrap["terminationMessagePolicy"] = "FallbackToLogsOnError"
     data["sts"]["spec"]["template"]["spec"]["containers"].append({
         "name": "key-backup", "env": [{"name": "KEY_BUNDLE_FILE", "value": "keys.bundle.enc"},
                                          {"name": "KEY_BUNDLE_META_FILE", "value": "keys.bundle.meta"}],
@@ -400,6 +404,23 @@ class TargetedRestoreTests(unittest.TestCase):
         self.assertLess(events.index("target created"), events.index("resume"))
         recovered = next(p for p in state["pods"]["items"] if p["metadata"]["name"] == "tonnode-2")
         self.assertEqual(recovered["status"]["phase"], "Pending")
+
+    def test_verified_runtime_preserves_bootstrap_privileges_and_ownership_order(self):
+        original = fixtures()
+        spec = original["sts"]["spec"]["template"]["spec"]
+        main = spec["containers"][0]
+        main["securityContext"] = {"runAsUser": 1000, "runAsGroup": 1000}
+        main["volumeMounts"] = [mount for mount in main["volumeMounts"] if mount["name"] != "keybundle"]
+        bootstrap = spec["initContainers"][-1]
+        bootstrap["securityContext"] = {"runAsUser": 0, "runAsGroup": 0}
+        spec["initContainers"].append({"name": "prepare-runtime-ownership", "image": main["image"]})
+        result, state, _, phase = self.flow("success", data=original)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(phase, "complete")
+        actual = state["sts"]["spec"]["template"]["spec"]["initContainers"]
+        self.assertEqual([item["name"] for item in actual[-2:]], ["restore-node-bootstrap", "prepare-runtime-ownership"])
+        self.assertEqual(actual[-2]["securityContext"], bootstrap["securityContext"])
+        self.assertEqual(actual[-2]["volumeMounts"], bootstrap["volumeMounts"])
 
     def test_capacity_backup_or_crypto_failure_cannot_touch_target_storage(self):
         for mode in ("no-capacity", "backup-failure", "bad-bundle"):

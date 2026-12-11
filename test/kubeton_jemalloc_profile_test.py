@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -66,6 +67,62 @@ print('synthetic validator build information')
         self.binary.write_text(text)
         with self.assertRaises(RuntimeError):
             PROFILE.probe(self.binary)
+
+    def test_verified_artifact_is_snapshotted_before_profiling(self):
+        image = "registry.example/ton@sha256:" + "1" * 64
+        digest = "2" * 64
+        sources = ("bin", "fift", "smartcont")
+
+        def snapshot(_sources, _digest, active, image_ref):
+            (active / "bin").mkdir(parents=True)
+            (active / "bin/validator-engine").write_bytes(self.binary.read_bytes())
+            (active / "bin/validator-engine").chmod(0o755)
+            (active / "image-ref").write_text(image_ref + "\n")
+
+        upstream = SimpleNamespace(
+            expected_artifact_digest=mock.Mock(return_value=digest),
+            artifact_sources=mock.Mock(return_value=sources),
+            snapshot_artifacts=mock.Mock(side_effect=snapshot),
+            check_binaries=mock.Mock(),
+            remove_snapshot=mock.Mock(),
+        )
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            with (mock.patch.dict(sys.modules, {"entrypoint": upstream}),
+                  mock.patch.object(sys, "path", sys.path.copy()),
+                  mock.patch.dict(os.environ, {"TON_IMAGE_REF": image, "TON_ARTIFACTS_SHA256": digest})):
+                self.assertEqual(PROFILE.run([sys.executable, "-c", "pass"], 19, 34, 8, self.root,
+                                             verify_artifacts=True), 0)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        active = upstream.snapshot_artifacts.call_args.args[2]
+        upstream.snapshot_artifacts.assert_called_once_with(sources, digest, active, image)
+        upstream.check_binaries.assert_called_once_with(active)
+        upstream.remove_snapshot.assert_called_once_with(active)
+        self.assertFalse(active.exists())
+        session = next(self.root.iterdir())
+        self.assertEqual((session / "validator-engine").read_bytes(), self.binary.read_bytes())
+        self.assertEqual(json.loads((session / "metadata.json").read_text())["tonImage"], image)
+
+    def test_failed_artifact_verification_does_not_run_probe_or_entrypoint(self):
+        upstream = SimpleNamespace(
+            expected_artifact_digest=mock.Mock(return_value="2" * 64),
+            artifact_sources=mock.Mock(return_value=("bin", "fift", "smartcont")),
+            snapshot_artifacts=mock.Mock(side_effect=ValueError("TON artifact digest mismatch")),
+            check_binaries=mock.Mock(),
+            remove_snapshot=mock.Mock(),
+        )
+        with (mock.patch.dict(sys.modules, {"entrypoint": upstream}),
+              mock.patch.object(sys, "path", sys.path.copy()),
+              mock.patch.object(PROFILE, "probe") as probe,
+              mock.patch.object(subprocess, "Popen") as popen):
+            with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+                PROFILE.run([sys.executable, "-c", "pass"], 19, 34, 8, self.root,
+                            verify_artifacts=True)
+        probe.assert_not_called()
+        popen.assert_not_called()
+        self.assertFalse(self.root.exists())
 
     def test_session_saves_exact_binary_identity_with_private_permissions(self):
         with mock.patch.dict(os.environ, {"VAULT_TOKEN": "must-never-appear-in-metadata"}):

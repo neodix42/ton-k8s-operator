@@ -476,6 +476,16 @@ func TestKeyMigrationFailurePreservesPersistentSecrets(t *testing.T) {
 	}
 }
 
+func TestKeyMigrationIgnoresEmptyRuntimeOwnershipMarkers(t *testing.T) {
+	work, bundle := keyRAMTempDir(t), keyRAMTempDir(t)
+	for _, name := range []string{".ownership-1000", ".container.lock"} {
+		writeKeyFixture(t, work, "raw-work/controller/"+name, "")
+	}
+	if output, err := runKeyScript(t, keyMigrationPrepareScript+`test "$MIGRATION_PENDING" = false`, work, bundle); err != nil {
+		t.Fatalf("runtime ownership markers must not trigger plaintext migration: %v\n%s", err, output)
+	}
+}
+
 func TestKeyMigrationRejectsRawSecretSymlinks(t *testing.T) {
 	for _, name := range []string{"controller", "keys", "db/keyring"} {
 		t.Run(name, func(t *testing.T) {

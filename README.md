@@ -32,6 +32,39 @@ must stay fixed across restarts. See [validator image provenance](SECURITY.md#15
 
 The `stage-ton-exporter` init container takes the exporter script from the MyTonCtrl image. The `export-ton-binaries` init container runs it in the official TON image, bypassing that image's normal entrypoint, and exports its artifacts into a shared `emptyDir`. MyTonCtrl mounts `/ton-artifacts` read-only and selects a private `/run/ton-active` snapshot before starting services. Changing either image rolls the pod; application code and binaries are supplied by the images.
 
+### Unprivileged MyTonCtrl with verified TON artifacts
+
+For a MyTonCtrl build with the unprivileged entrypoint and artifact verification,
+set both image pins and add the literal `TON_ARTIFACTS_SHA256` entry to the
+existing `tonNode.env` list. This is the SHA-256 of the exported artifact
+manifests for the selected TON image and architecture. Review it independently
+before deploying. The exporter and MyTonCtrl both check this configured value.
+
+For example, this pair uses the MyTonCtrl build from `dc7f91e` and the chart's
+official AMD64 TON image:
+
+```yaml
+tonNode:
+  image: ghcr.io/neodix42/mytonctrl:dev@sha256:2963d207b8cf92adb28f5e9f7dbe2f288da916e86ed4ef43ad81b78c6d02c89e
+  tonImage: ghcr.io/ton-blockchain/ton:v2026.10-amd64@sha256:8fc28338ed4fd720732bc865251a7bf2fd73a8de8ce53b19ecf07eab23736134
+  env:
+    # Add this entry alongside the fleet's existing environment entries.
+    - name: TON_ARTIFACTS_SHA256
+      value: a5dc0bee2bd63b9c04ba876dd8aaf9f757a03b50258fd2194a955ca62dfb3a99
+```
+
+The ownership init prepares existing work data and, when enabled, the memory
+mounts for UID/GID 1000. MyTonCtrl then runs with all Linux capabilities dropped
+and privilege escalation disabled. The key helper retains access to the
+encrypted bundle and reports readiness when the bundle is available.
+
+Apply the image pins and approval in the same Helm values update. When replacing
+the verified TON image, update its artifact digest in that same operation.
+`kubeton upgrade` can change the MyTonCtrl image independently when the deployed
+TON image and approval stay the same.
+
+## Managed resources
+
 This operator creates and manages:
 - `TonNode` custom resources (`ton.ton.org/v1alpha1`)
 - A headless `Service` per `TonNode`

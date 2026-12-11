@@ -7110,7 +7110,7 @@ victoria_logs_collector_exclude_filter() {
 
   # Exclude before reading container files. Helpers can print private keys,
   # and arbitrary workloads/metadata have not been reviewed for collection.
-  ton_containers='^(ton-node|prepare-persistent-layout|stage-ton-exporter|export-ton-binaries)$'
+  ton_containers='^(ton-node|prepare-persistent-layout|stage-ton-exporter|export-ton-binaries|prepare-runtime-ownership)$'
   storage_apps='^(longhorn-manager|longhorn-driver-deployer|longhorn-csi-plugin|csi-attacher|csi-provisioner|csi-resizer|csi-snapshotter|instance-manager|engine-image)$'
   storage_containers='^(longhorn-manager|longhorn-driver-deployer|longhorn-csi-plugin|node-driver-registrar|longhorn-liveness-probe|csi-attacher|csi-provisioner|csi-resizer|csi-snapshotter|instance-manager|engine-image(-[a-z0-9-]+)?)$'
   printf '%s:=%%{HOSTNAME} or not ((%s:="ton-node" and %s:="ton-k8s-operator" and %s:~"%s") or (%s:=%s and %s:="controller-manager" and %s:="manager") or (%s:=%s and %s:~"%s" and %s:~"%s"))' \
@@ -20163,7 +20163,7 @@ run_bootstrap_baremetal() {
 ton_upgrade_tonnode_row() {
   local ns="$1" name="$2"
   run_with_timeout "$STATUS_EXEC_TIMEOUT" kubectl -n "$ns" get tonnodes.ton.ton.org "$name" --ignore-not-found \
-    -o go-template='{{.spec.image}}{{"\x1f"}}{{.spec.tonImage}}{{"\x1f"}}{{.spec.replicas}}{{"\x1f"}}{{.metadata.resourceVersion}}'
+    -o go-template='{{.spec.image}}{{"\x1f"}}{{.spec.tonImage}}{{"\x1f"}}{{.spec.replicas}}{{"\x1f"}}{{.metadata.resourceVersion}}{{"\x1f"}}{{range .spec.env}}{{if eq .name "TON_ARTIFACTS_SHA256"}}{{if and .value (not .valueFrom)}}{{.value}}{{else}}!{{end}}{{end}}{{end}}'
 }
 
 ton_upgrade_statefulset_row() {
@@ -20225,8 +20225,9 @@ ton_upgrade_backup_keys() {
 }
 
 wait_ton_image_upgrade() {
-  local ns="$1" name="$2" image="$3" ton_image="$4" replicas="$5" deadline="$6"
+  local ns="$1" name="$2" image="$3" ton_image="$4" replicas="$5" deadline="$6" artifact_digest="$7"
   local row current_image current_ton exporter generation observed current_replicas remaining pods
+  local current_artifact_digest
   echo "[upgrade] Waiting for ${ns}/${name} to use the requested images ..."
   while :; do
     row="$(ton_upgrade_statefulset_row "$ns" "$name")" || return 1
@@ -20253,8 +20254,9 @@ wait_ton_image_upgrade() {
     kubectl -n "$ns" rollout status "statefulset/${name}" --timeout="${remaining}s" || return 1
   fi
   row="$(ton_upgrade_tonnode_row "$ns" "$name")" || return 1
-  IFS=$'\x1f' read -r current_image current_ton current_replicas _ <<<"$row"
-  if [[ "$current_image" != "$image" || "$current_ton" != "$ton_image" || "$current_replicas" != "$replicas" ]]; then
+  IFS=$'\x1f' read -r current_image current_ton current_replicas _ current_artifact_digest <<<"$row"
+  if [[ "$current_image" != "$image" || "$current_ton" != "$ton_image" || "$current_replicas" != "$replicas" ||
+      "${current_artifact_digest#sha256:}" != "$artifact_digest" ]]; then
     echo "Error: TonNode ${ns}/${name} changed during upgrade; rerun kubeton upgrade to inspect the new state." >&2
     return 1
   fi
@@ -20282,7 +20284,8 @@ run_upgrade() {
   fi
   local image ton_image ns name row current_image current_ton replicas resource_version
   local sts_image sts_ton exporter generation observed sts_replicas pods patch_fields="" deadline
-  local checked_image checked_ton checked_replicas
+  local current_artifact_digest configured_artifact_digest artifact_digest_rc=0
+  local checked_image checked_ton checked_replicas checked_artifact_digest
   image="$(resolve_tonnode_path_scalar_from_values_file "$TON_VALUES_FILE" image)" || {
     echo "Error: tonNode.image is missing from ${TON_VALUES_FILE}." >&2; return 1;
   }
@@ -20304,9 +20307,22 @@ run_upgrade() {
   ns="$(resolve_tonnode_namespace_from_values)"
   name="$(resolve_tonnode_name_from_values)"
   row="$(ton_upgrade_tonnode_row "$ns" "$name")" || return 1
-  IFS=$'\x1f' read -r current_image current_ton replicas resource_version <<<"$row"
+  IFS=$'\x1f' read -r current_image current_ton replicas resource_version current_artifact_digest <<<"$row"
   if ! [[ "$replicas" =~ ^[0-9]+$ ]] || [[ -z "$resource_version" ]]; then
     echo "Error: cannot read the deployed TonNode ${ns}/${name}; run kubeton start first." >&2
+    return 1
+  fi
+  configured_artifact_digest="$(resolve_effective_tonnode_env_value TON_ARTIFACTS_SHA256)" || artifact_digest_rc=$?
+  if (( artifact_digest_rc == 2 )) ||
+      [[ -n "$current_artifact_digest" && ! "$current_artifact_digest" =~ ^(sha256:)?[a-f0-9]{64}$ ]] ||
+      [[ -n "$current_artifact_digest" && "$artifact_digest_rc" == 3 ]] ||
+      [[ -n "$configured_artifact_digest" && "${configured_artifact_digest#sha256:}" != "${current_artifact_digest#sha256:}" ]]; then
+    echo "Error: kubeton upgrade changes images only. Apply the approved TON_ARTIFACTS_SHA256 and image together with the chart values." >&2
+    return 1
+  fi
+  current_artifact_digest="${current_artifact_digest#sha256:}"
+  if [[ -n "$current_artifact_digest" && "$(pin_shipped_validator_image "$current_ton")" != "$ton_image" ]]; then
+    echo "Error: verified TON image upgrades require applying the reviewed tonNode.tonImage and TON_ARTIFACTS_SHA256 together with the chart values." >&2
     return 1
   fi
   row="$(ton_upgrade_statefulset_row "$ns" "$name")" || return 1
@@ -20329,12 +20345,13 @@ run_upgrade() {
   fi
   if [[ -n "$patch_fields" ]]; then
     ton_upgrade_backup_keys "$ns" "$name" "$pods" || return 1
-    # Backups can outlast a status update. Refresh resourceVersion, but reject
-    # a concurrent image/replica edit before applying this image-only patch.
+    # Backups can outlast a status update. Refresh resourceVersion while
+    # preserving the images, replica count and approval checked above.
     row="$(ton_upgrade_tonnode_row "$ns" "$name")" || return 1
-    IFS=$'\x1f' read -r checked_image checked_ton checked_replicas resource_version <<<"$row"
+    IFS=$'\x1f' read -r checked_image checked_ton checked_replicas resource_version checked_artifact_digest <<<"$row"
     if [[ "$checked_image" != "$current_image" || "$checked_ton" != "$current_ton" \
-      || "$checked_replicas" != "$replicas" || -z "$resource_version" ]]; then
+      || "$checked_replicas" != "$replicas" || "${checked_artifact_digest#sha256:}" != "$current_artifact_digest" ||
+      -z "$resource_version" ]]; then
       echo "Error: TonNode ${ns}/${name} changed during key backup; rerun kubeton upgrade." >&2
       return 1
     fi
@@ -20344,7 +20361,7 @@ run_upgrade() {
     echo "[upgrade] Requested images are already configured; resuming the pending rollout."
   fi
   deadline=$(( $(date +%s) + KUBETON_UPGRADE_TIMEOUT_SECONDS ))
-  wait_ton_image_upgrade "$ns" "$name" "$image" "$ton_image" "$replicas" "$deadline"
+  wait_ton_image_upgrade "$ns" "$name" "$image" "$ton_image" "$replicas" "$deadline" "$current_artifact_digest"
 }
 
 run_start() {
@@ -21274,15 +21291,22 @@ run_restore_keys_targeted() (
   kubectl -n "$ns" delete pod "$helper" --wait=true --timeout=120s >/dev/null; helper=""
   kubectl get nodes -o json > "$checkpoint/nodes.json"
   python3 -c '
-import copy,json,sys
+import json,sys
 root=sys.argv[1]; node=sys.argv[2]; map_key=sys.argv[3]; s=json.load(open(root+"/statefulset.json")); c=json.load(open(root+"/plan.json")); nodes=json.load(open(root+"/nodes.json")); hosts={n["metadata"]["name"]:n["metadata"].get("labels",{}).get("kubernetes.io/hostname",n["metadata"]["name"]) for n in nodes["items"]}; mapping=dict(c["running"]); mapping[str(c["ordinal"])]=node
 s["metadata"]={k:v for k,v in s["metadata"].items() if k in ("name","namespace","labels","annotations","ownerReferences")}; s.pop("status",None); s["metadata"].setdefault("annotations",{})[map_key]=",".join(k+"="+v for k,v in sorted(mapping.items(),key=lambda x:int(x[0]))); s["spec"]["updateStrategy"]={"type":"OnDelete"}; spec=s["spec"]["template"]["spec"]; spec.setdefault("affinity",{})["nodeAffinity"]={"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":sorted({hosts[n] for n in mapping.values()})}]}]}}
 # Refresh the shared helper while retaining the operator-managed recovery
-# init. Only the fresh target bundle has a bootstrap request.
+# mounts, privileges and ordering. Only the fresh target has a request.
 main=next(container for container in spec["containers"] if container["name"]=="ton-node")
-bootstrap={key:copy.deepcopy(main[key]) for key in ("image","imagePullPolicy","env","envFrom","resources","volumeMounts") if key in main}
-bootstrap.update(name="restore-node-bootstrap",command=["/opt/mytonctrl/venv/bin/python","-c",open(sys.argv[4]).read(),"restore-bootstrap"],terminationMessagePolicy="FallbackToLogsOnError")
-spec["initContainers"]=[container for container in spec.get("initContainers",[]) if container["name"]!="restore-node-bootstrap"]+[bootstrap]
+bootstraps=[container for container in spec["initContainers"]
+            if container["name"]=="restore-node-bootstrap" and container.get("image")==main["image"]
+            and container.get("command", [])[:2]==["/opt/mytonctrl/venv/bin/python","-c"]
+            and container["command"][-1]=="restore-bootstrap"]
+if len(bootstraps)!=1:
+    raise ValueError("expected one matching operator-managed restore bootstrap")
+bootstrap=bootstraps[0]
+bootstrap["command"]=["/opt/mytonctrl/venv/bin/python","-c",open(sys.argv[4]).read(),"restore-bootstrap"]
+spec["initContainers"]=[container for container in spec["initContainers"]
+                        if container is bootstrap or container["name"]!="restore-node-bootstrap"]
 print(json.dumps(s))
 ' "$checkpoint" "$destination" "$STICKY_ORDINAL_NODE_MAP_ANNOTATION_KEY" "$CHART_DIR/fleet.py" > "$checkpoint/replacement-statefulset.json"
   kubectl create -f "$checkpoint/replacement-statefulset.json" >/dev/null

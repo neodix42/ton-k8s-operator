@@ -266,7 +266,7 @@ def pod(app, container, namespace="default", **extra):
     return values
 
 ton_labels = {"kubernetes.pod_labels.app.kubernetes.io/managed-by": "ton-k8s-operator"}
-for container in ("ton-node", "prepare-persistent-layout", "stage-ton-exporter", "export-ton-binaries"):
+for container in ("ton-node", "prepare-persistent-layout", "stage-ton-exporter", "export-ton-binaries", "prepare-runtime-ownership"):
     assert not excluded(pod("ton-node", container, **ton_labels)), container
 for container in ("key-restore", "key-backup", "bootstrap-config", "unknown-secret-sidecar"):
     assert excluded(pod("ton-node", container, **ton_labels)), container

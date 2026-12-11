@@ -8,6 +8,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+const rootInstallUser = "root"
+
 // splitInstallationArgs matches Python shlex.split's quote and escape handling.
 // Arguments are data: substitutions, variables and comments are never executed.
 func splitInstallationArgs(value string) ([]string, error) {
@@ -78,6 +80,9 @@ func validateInstallationArgs(node *tonv1alpha1.TonNode) string {
 	if message != "" {
 		return message
 	}
+	if verifiedRuntimeEnabled(node) && (topology.userDynamic || (topology.user != rootInstallUser && topology.user != "validator")) {
+		return "the verified MyTonCtrl runtime requires a literal root or validator installation identity and always runs as UID/GID 1000"
+	}
 	return topology.validate(keyManagementEnabled(node))
 }
 
@@ -107,7 +112,7 @@ func resolveInstallationTopology(node *tonv1alpha1.TonNode) (installationTopolog
 	// explicit container argv. Repeated value options use the last occurrence.
 	var topology installationTopology
 	topology.work, topology.workDynamic = installationEnvValue(environment, "TON_WORK_DIR", "/var/ton-work")
-	topology.user, topology.userDynamic = installationEnvValue(environment, "MTC_USER", "root")
+	topology.user, topology.userDynamic = installationEnvValue(environment, "MTC_USER", rootInstallUser)
 	if message := validateInstallationOptions(args, &topology); message != "" {
 		return installationTopology{}, message
 	}
@@ -274,7 +279,7 @@ func (topology installationTopology) validate(keyManagement bool) string {
 		if topology.userDynamic {
 			return "spec.env MTC_USER must be literal when key management is enabled"
 		}
-		if topology.user != "root" && topology.user != "validator" {
+		if topology.user != rootInstallUser && topology.user != "validator" {
 			return "MyTonCtrl -u/--user/MTC_USER must be root or validator when key management is enabled so restored client keys remain readable"
 		}
 	}

@@ -4,6 +4,7 @@ No preload, debugger attachment, heap contents or private environment is saved.
 The same script is embedded into the operator, so no new runtime image is needed.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 import datetime
 import fcntl
 import hashlib
@@ -155,14 +156,41 @@ def snapshot_memory(session):
     write_json(session / "memory.json", values)
 
 
-def run(command, sample_log2, interval_log2, max_profiles, root=PROFILE_ROOT, binary=None):
+@contextmanager
+def artifact_binary(verify_artifacts):
+    if not verify_artifacts:
+        yield (Path(os.environ.get("TON_ARTIFACTS_DIR") or "/ton-artifacts")
+               / "current/bin/validator-engine").resolve(strict=True)
+        return
+    # Match the controller's trust boundary before running even --version.
+    # The private snapshot also gives symbolization the exact bytes we probed.
+    sys.path.insert(0, "/usr/local/lib/mytonctrl")
+    from entrypoint import (
+        artifact_sources, check_binaries, expected_artifact_digest,
+        remove_snapshot, snapshot_artifacts,
+    )
+
+    digest = expected_artifact_digest(os.environ)
+    sources = artifact_sources(os.environ, digest)
+    with tempfile.TemporaryDirectory(prefix="jemalloc-artifacts-") as temporary:
+        active = Path(temporary) / "ton-active"
+        try:
+            snapshot_artifacts(sources, digest, active, os.environ.get("TON_IMAGE_REF"))
+            check_binaries(active)
+            yield active / "bin/validator-engine"
+        finally:
+            if active.exists():
+                remove_snapshot(active)
+
+
+def run(command, sample_log2, interval_log2, max_profiles, root=PROFILE_ROOT, binary=None,
+        verify_artifacts=False):
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if binary is None:
-        binary = (Path(os.environ.get("TON_ARTIFACTS_DIR") or "/ton-artifacts")
-                  / "current/bin/validator-engine").resolve(strict=True)
-    probe(binary)
-    session, lock = create_session(binary, root)
+    binary_context = nullcontext(binary) if binary is not None else artifact_binary(verify_artifacts)
+    with binary_context as selected:
+        probe(selected)
+        session, lock = create_session(selected, root)
     child = None
 
     def forward(signum, _frame):
@@ -205,14 +233,16 @@ def main():
     parser.add_argument("--sample-log2", type=int, choices=range(10, 31), default=19)
     parser.add_argument("--interval-log2", type=int, choices=range(20, 41), default=34)
     parser.add_argument("--max-profiles", type=int, choices=range(2, 101), default=8)
+    parser.add_argument("--verify-artifacts", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a child command is required")
     try:
-        return run(command, args.sample_log2, args.interval_log2, args.max_profiles)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        return run(command, args.sample_log2, args.interval_log2, args.max_profiles,
+                   verify_artifacts=args.verify_artifacts)
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         log(f"Cannot start profiling: {error}")
         return 1
 

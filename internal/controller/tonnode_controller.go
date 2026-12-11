@@ -665,6 +665,9 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 	stickyNodeHostnames []string,
 ) corev1.PodTemplateSpec {
 	env := mergeEnvVars(defaultTonEnv(tonNode, publicIP), tonNode.Spec.Env)
+	if verifiedRuntimeEnabled(tonNode) {
+		env = mergeEnvVars(env, verifiedTonArtifactEnv(tonNode))
+	}
 	if keyManagementEnabled(tonNode) {
 		// Generic Python/cloud-tool scratch must not escape the checked RAM
 		// mount through a user-supplied TMPDIR or SDK configuration directory.
@@ -717,8 +720,10 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 			corev1.VolumeMount{Name: keyringTmpfsVolume, MountPath: "/var/ton-work/db/keyring"},
 			corev1.VolumeMount{Name: secretScratchVolume, MountPath: "/tmp"},
 			corev1.VolumeMount{Name: runtimeRunVolume, MountPath: "/run"},
-			corev1.VolumeMount{Name: keyBundleClaim, MountPath: keyBundleMountPath},
 		)
+		if !verifiedRuntimeEnabled(tonNode) {
+			volumeMounts = append(volumeMounts, corev1.VolumeMount{Name: keyBundleClaim, MountPath: keyBundleMountPath})
+		}
 	}
 
 	container := corev1.Container{
@@ -789,10 +794,7 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 		configureKeyAgentWorkloadIdentity(tonNode, &podSpec, &keyRestore, &keyBackup)
 		podSpec.InitContainers = append(podSpec.InitContainers, keyRestore)
 		podSpec.Containers = append(podSpec.Containers, keyBackup)
-		podSpec.Containers[0].ReadinessProbe.Exec.Command[2] = strings.TrimSpace(podSpec.Containers[0].ReadinessProbe.Exec.Command[2]) + fmt.Sprintf(
-			" && test -s '%s' && test -s '%s'\n",
-			strings.ReplaceAll("/var/ton-key-bundle/"+desiredKeyBundleFileName(tonNode), "'", "'\"'\"'"),
-			strings.ReplaceAll("/var/ton-key-bundle/"+desiredKeyBundleMetaFileName(tonNode), "'", "'\"'\"'"))
+		configureKeyBundleReadiness(tonNode, &podSpec)
 		podSpec.Containers[0].Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{
 			Exec: &corev1.ExecAction{Command: []string{"sh", "-ec", "ulimit -c 0; systemctl stop mytoncore validator || true\ndate -u > /tmp/key-runtime.quiesced\n" + requestSecretCheckpointScript}},
 		}}
@@ -845,6 +847,9 @@ func (r *TonNodeReconciler) desiredPodTemplate(
 		// Restore identity/configuration first, then seed a fresh database before
 		// either validator or MyTonCore can start. Ordinary starts return at once.
 		podSpec.InitContainers = append(podSpec.InitContainers, desiredRestoreNodeBootstrapInitContainer(container))
+	}
+	if verifiedRuntimeEnabled(tonNode) {
+		configureVerifiedRuntimeHelpers(tonNode, &podSpec)
 	}
 
 	configureJemallocProfiling(tonNode, &podSpec.Containers[0])
@@ -1246,7 +1251,7 @@ for attempt in $(seq 1 80); do
   sleep 1
 done
 perform_backup allow-initializing
-date -u > /tmp/key-backup.shutdown.done
+publish_checkpoint_signal /tmp/key-backup.shutdown.done "$(date -u)"
 `}},
 		}},
 	}
@@ -1500,6 +1505,24 @@ REQUEST_FILE="/tmp/key-backup.request"
 DONE_FILE="/tmp/key-backup.done"
 FAIL_FILE="/tmp/key-backup.failed"
 AUTO_BOOTSTRAP_FLAG="${KEY_AUTO_BOOTSTRAP_BUNDLE:-true}"
+
+publish_checkpoint_signal() (
+  target="$1"
+  message="$2"
+  if is_true "${KUBETON_ROOTLESS_RUNTIME:-false}"; then
+    # Publish into shared tmpfs by rename so a link created by the validator
+    # cannot redirect a root write.
+    signal_file="$(mktemp /tmp/.key-backup-signal.XXXXXX)" || return 1
+    if ! { printf '%s\n' "$message" > "$signal_file" \
+        && chown 1000:1000 "$signal_file" \
+        && mv -fT -- "$signal_file" "$target"; }; then
+      rm -f -- "$signal_file"
+      return 1
+    fi
+  else
+    printf '%s\n' "$message" > "$target"
+  fi
+)
 
 need_bin() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -1789,16 +1812,16 @@ while true; do
     fi
     for request_id in $checkpoint_requests; do
       case "$request_id" in *[!a-f0-9-]*|'') continue;; esac
-      printf '%s\n' "$checkpoint_result" > "/tmp/key-backup.acks/$request_id"
+      publish_checkpoint_signal "/tmp/key-backup.acks/$request_id" "$checkpoint_result"
       rm -f "/tmp/key-backup.requests/$request_id"
     done
   elif [ -f "$REQUEST_FILE" ]; then
     rm -f "$REQUEST_FILE" "$DONE_FILE" "$FAIL_FILE"
     if perform_backup; then
       last_snapshot="$COMMITTED_FINGERPRINT"
-      date -u +%Y-%m-%dT%H:%M:%SZ >"$DONE_FILE"
+      publish_checkpoint_signal "$DONE_FILE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     else
-      echo "backup failed at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$FAIL_FILE"
+      publish_checkpoint_signal "$FAIL_FILE" "backup failed at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     fi
   elif auto_backup_ready && { bundle_present || is_true "$AUTO_BOOTSTRAP_FLAG"; }; then
     current_snapshot="$(secret_state_fingerprint)" || { sleep 2; continue; }

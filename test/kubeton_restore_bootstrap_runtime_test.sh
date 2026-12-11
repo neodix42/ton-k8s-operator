@@ -8,7 +8,7 @@ if [[ "${KUBETON_RESTORE_RUNTIME_TEST_CONTAINER:-}" != 1 ]]; then
   repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   image="${MYTONCTRL_RUNTIME_TEST_IMAGE:-ghcr.io/neodix42/mytonctrl:v1.0.5}"
   command -v docker >/dev/null 2>&1 || { echo 'Docker is required for test-restore-bootstrap-runtime.' >&2; exit 1; }
-  exec docker run --rm --network none --read-only \
+  exec docker run --rm --network none --read-only --user 0:0 \
     --tmpfs /tmp:rw,nosuid,nodev,size=64m \
     --tmpfs /var/ton-work:rw,nosuid,nodev,size=64m \
     --tmpfs /var/ton-key-bundle:rw,nosuid,nodev,size=16m \

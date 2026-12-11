@@ -66,7 +66,11 @@ func configureJemallocProfiling(node *tonv1alpha1.TonNode, main *corev1.Containe
 	main.Args = []string{
 		"--sample-log2", strconv.Itoa(int(jemallocValue(config.SampleLog2, 19))),
 		"--interval-log2", strconv.Itoa(int(jemallocValue(config.IntervalLog2, 34))),
-		"--max-profiles", strconv.Itoa(int(jemallocValue(config.MaxProfiles, 8))), "--",
+		"--max-profiles", strconv.Itoa(int(jemallocValue(config.MaxProfiles, 8))),
 	}
+	if verifiedRuntimeEnabled(node) {
+		main.Args = append(main.Args, "--verify-artifacts")
+	}
+	main.Args = append(main.Args, "--")
 	main.Args = append(main.Args, command...)
 }

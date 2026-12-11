@@ -57,7 +57,9 @@ case "$operation ${1:-}" in
     if [[ "$FAKE_MODE" == status-write && "$count" -gt 1 ]]; then resource_version=8; fi
     if [[ "$FAKE_MODE" == concurrent-edit && "$count" -gt 1 ]]; then current_ctrl=concurrent-image:v3; fi
     if [[ "$FAKE_MODE" == final-cr-drift && -e "$FAKE_STATE/rolled-out" ]]; then current_ton=concurrent-ton:v3; fi
-    printf '%s\037%s\037%s\037%s\n' "$current_ctrl" "$current_ton" "$FAKE_REPLICAS" "$resource_version"
+    artifact_digest="${FAKE_ARTIFACT_DIGEST:-}"
+    if [[ "$FAKE_MODE" == concurrent-artifact-edit && "$count" -gt 1 ]]; then artifact_digest="${artifact_digest/a/b}"; fi
+    printf '%s\037%s\037%s\037%s\037%s\n' "$current_ctrl" "$current_ton" "$FAKE_REPLICAS" "$resource_version" "$artifact_digest"
     ;;
   'get statefulset')
     [[ "${2:-}" == test-tonnode ]] || exit 93
@@ -173,6 +175,7 @@ new_case() {
   export FAKE_DESIRED_TON=ghcr.io/ton-blockchain/ton:v2026.09-amd64
   export FAKE_CURRENT_CTRL=ghcr.io/neodix42/mytonctrl:v1
   export FAKE_CURRENT_TON=ghcr.io/ton-blockchain/ton:v2026.08-amd64
+  unset FAKE_ARTIFACT_DIGEST
   export FAKE_REPLICAS=1
   export TON_VALUES_FILE="$FAKE_STATE/values.yaml"
   export KUBETON_UPGRADE_TIMEOUT_SECONDS=5 KUBETON_LAUNCH_LOGS_ENABLED=false
@@ -272,6 +275,41 @@ new_case controller-only
 FAKE_CURRENT_TON="$FAKE_DESIRED_TON"
 run_case success source
 assert_patch_fields true false
+
+verified_digest="$(printf 'a%.0s' {1..64})"
+new_case verified-ton-image-change
+export FAKE_ARTIFACT_DIGEST="$verified_digest"
+run_case failure source
+assert_contains 'verified TON image upgrades require' "$FAKE_STATE/output"
+[[ ! -e "$FAKE_STATE/patch.json" ]] || fail 'verified TON image changed without digest approval'
+
+new_case verified-runtime-enable
+cat >>"$TON_VALUES_FILE" <<VALUES
+  env:
+    - name: TON_ARTIFACTS_SHA256
+      value: $verified_digest
+VALUES
+run_case failure source
+assert_contains 'Apply the approved TON_ARTIFACTS_SHA256' "$FAKE_STATE/output"
+[[ ! -e "$FAKE_STATE/patch.json" ]] || fail 'verified runtime image changed without approval configuration'
+
+new_case verified-controller-only
+export FAKE_ARTIFACT_DIGEST="sha256:$verified_digest"
+FAKE_CURRENT_TON="$FAKE_DESIRED_TON"
+cat >>"$TON_VALUES_FILE" <<VALUES
+  env:
+    - name: TON_ARTIFACTS_SHA256
+      value: "$verified_digest"
+VALUES
+run_case success source
+assert_patch_fields true false
+
+new_case concurrent-artifact-edit
+export FAKE_ARTIFACT_DIGEST="$verified_digest"
+FAKE_CURRENT_TON="$FAKE_DESIRED_TON"
+run_case failure source
+assert_contains 'changed during key backup' "$FAKE_STATE/output"
+[[ ! -e "$FAKE_STATE/patch.json" ]] || fail 'upgrade overwrote a changed approval'
 
 new_case status-write
 run_case success source
