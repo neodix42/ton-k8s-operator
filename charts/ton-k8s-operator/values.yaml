@@ -6,7 +6,7 @@ namespace:
 
 image:
   repository: ghcr.io/neodix42/ton-k8s-operator
-  tag: 0.5.30
+  tag: 0.5.31
   pullPolicy: IfNotPresent
   pullSecrets: []
 
