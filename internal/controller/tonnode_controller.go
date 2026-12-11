@@ -97,6 +97,7 @@ const (
 	walletsTmpfsVolume       = "wallets-tmpfs"
 	keyBundleMountPath       = "/var/ton-key-bundle"
 	persistentLayoutInitName = "prepare-persistent-layout"
+	keyRestoreContainerName  = "key-restore"
 
 	readyConditionType = "Ready"
 
@@ -253,7 +254,7 @@ func (r *TonNodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ServiceAccount{}).
 		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(r.tonNodesUsingDefaultPullSecrets),
 			builder.WithPredicates(predicate.NewPredicateFuncs(func(object client.Object) bool {
-				return object.GetName() == "default"
+				return object.GetName() == defaultServiceAccountName
 			}))).
 		Named("tonnode").
 		Complete(r)
@@ -981,7 +982,7 @@ func validateKeyManagementSpec(tonNode *tonv1alpha1.TonNode) string {
 			if keySpec.WorkloadIdentityAudience != "" && keySpec.WorkloadIdentityAudience != awsWorkloadIdentityAudience {
 				return "spec.keyManagement.workloadIdentityAudience must be sts.amazonaws.com for kmsVendor=aws"
 			}
-		case "gcp":
+		case kmsVendorGCP:
 			if keySpec.WorkloadIdentityAudience != "" && !gcpWorkloadIdentityAudience.MatchString(keySpec.WorkloadIdentityAudience) {
 				return "spec.keyManagement.workloadIdentityAudience must be a Google Cloud workload identity pool provider URL for kmsVendor=gcp"
 			}
@@ -1210,7 +1211,7 @@ func desiredPersistentLayoutInitContainer(tonNode *tonv1alpha1.TonNode) corev1.C
 
 func desiredKeyRestoreInitContainer(tonNode *tonv1alpha1.TonNode) corev1.Container {
 	return corev1.Container{
-		Name:                     "key-restore",
+		Name:                     keyRestoreContainerName,
 		Image:                    desiredKeyAgentImage(tonNode),
 		ImagePullPolicy:          desiredKeyAgentImagePullPolicy(tonNode),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,

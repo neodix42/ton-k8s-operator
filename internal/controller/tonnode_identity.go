@@ -33,6 +33,8 @@ import (
 )
 
 const (
+	defaultServiceAccountName   = "default"
+	kmsVendorGCP                = "gcp"
 	awsWorkloadIdentityAudience = "sts.amazonaws.com"
 	keyAgentCredentialsVolume   = "key-agent-credentials"
 	keyAgentCredentialsPath     = "/var/run/secrets/ton-key-agent"
@@ -50,7 +52,7 @@ func validatorServiceAccountName(tonNode *tonv1alpha1.TonNode) string {
 
 func (r *TonNodeReconciler) reconcileValidatorServiceAccount(ctx context.Context, tonNode *tonv1alpha1.TonNode) error {
 	var defaultAccount corev1.ServiceAccount
-	if err := r.Get(ctx, client.ObjectKey{Namespace: tonNode.Namespace, Name: "default"}, &defaultAccount); client.IgnoreNotFound(err) != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: tonNode.Namespace, Name: defaultServiceAccountName}, &defaultAccount); client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("read default image pull secrets: %w", err)
 	}
 
@@ -123,7 +125,7 @@ func configureKeyAgentWorkloadIdentity(tonNode *tonv1alpha1.TonNode, podSpec *co
 			corev1.EnvVar{Name: "AWS_CONTAINER_CREDENTIALS_FULL_URI"},
 			corev1.EnvVar{Name: "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"},
 		)
-	case "gcp":
+	case kmsVendorGCP:
 		credentials.Sources = append(credentials.Sources, corev1.VolumeProjection{Secret: &corev1.SecretProjection{
 			LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
 			Items:                []corev1.KeyToPath{{Key: gcpCredentialConfigFile, Path: gcpCredentialConfigFile}},

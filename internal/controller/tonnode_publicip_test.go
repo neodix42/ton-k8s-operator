@@ -683,7 +683,7 @@ func TestDesiredPodTemplateKeyManagement(t *testing.T) {
 	if !hasMount(tpl.Spec.InitContainers[0].VolumeMounts, myTonCoreClaim, "/mnt/mytoncore") {
 		t.Fatalf("persistent layout init missing mytoncore mount")
 	}
-	if tpl.Spec.InitContainers[3].Name != "key-restore" {
+	if tpl.Spec.InitContainers[3].Name != keyRestoreContainerName {
 		t.Fatalf("expected identity restore before recovery bootstrap, got %q", tpl.Spec.InitContainers[3].Name)
 	}
 	if tpl.Spec.InitContainers[4].Name != restoreBootstrapName {
@@ -765,7 +765,7 @@ func TestDesiredPodTemplateTerminationMessagePolicies(t *testing.T) {
 		tonExporterInitName:      false,
 		tonBinariesInitName:      false,
 		restoreBootstrapName:     false,
-		"key-restore":            false,
+		keyRestoreContainerName:  false,
 		"bootstrap-config":       false,
 	}
 	for _, container := range tpl.Spec.InitContainers {

@@ -32,7 +32,7 @@ func TestReconcileValidatorIdentity(t *testing.T) {
 		},
 	}
 	defaultAccount := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: node.Namespace,
+		ObjectMeta: metav1.ObjectMeta{Name: defaultServiceAccountName, Namespace: node.Namespace,
 			Annotations: map[string]string{"eks.amazonaws.com/role-arn": "arn:aws:iam::123:role/default"}},
 		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "private-registry"}},
 		Secrets:          []corev1.ObjectReference{{Name: "default-token"}},
@@ -99,7 +99,7 @@ func TestKeyAgentWorkloadIdentity(t *testing.T) {
 		{provider: "vault"},
 		{provider: "kms", vendor: "aws"},
 		{provider: "kms", vendor: "aws", audience: "sts.amazonaws.com", credentialEnv: "AWS_WEB_IDENTITY_TOKEN_FILE"},
-		{provider: "kms", vendor: "gcp", audience: gcpAudience, credentialEnv: "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"},
+		{provider: "kms", vendor: kmsVendorGCP, audience: gcpAudience, credentialEnv: "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"},
 	} {
 		t.Run(tc.provider+"/"+tc.vendor+"/"+tc.credentialEnv, func(t *testing.T) {
 			node := &tonv1alpha1.TonNode{Spec: tonv1alpha1.TonNodeSpec{KeyManagement: &tonv1alpha1.TonNodeKeyManagementSpec{
@@ -124,11 +124,11 @@ func TestKeyAgentWorkloadIdentity(t *testing.T) {
 			if token := sources[0].ServiceAccountToken; token == nil || token.Audience != tc.audience || ptr.Deref(token.ExpirationSeconds, 0) != 600 {
 				t.Fatalf("unexpected token projection: %#v", token)
 			}
-			if tc.vendor == "gcp" && (len(sources) != 2 || sources[1].Secret == nil || sources[1].Secret.Name != "credentials") {
+			if tc.vendor == kmsVendorGCP && (len(sources) != 2 || sources[1].Secret == nil || sources[1].Secret.Name != "credentials") {
 				t.Fatalf("missing GCP credential config projection: %#v", sources)
 			}
 			for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
-				keyAgent := container.Name == "key-restore" || container.Name == "key-backup"
+				keyAgent := container.Name == keyRestoreContainerName || container.Name == "key-backup"
 				credentials := slices.ContainsFunc(container.VolumeMounts, func(m corev1.VolumeMount) bool {
 					return m.Name == keyAgentCredentialsVolume && m.ReadOnly && m.SubPath == ""
 				})

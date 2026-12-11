@@ -24,7 +24,7 @@ func TestManagedSecretsUseMemoryInEveryConsumer(t *testing.T) {
 		volumes[volume.Name] = volume
 	}
 	paths := []string{"/var/ton-work/keys", controllerWalletsPath, "/var/ton-work/controller", "/var/ton-work/db/keyring", "/tmp"}
-	consumers := map[string]bool{tonContainerName: false, "key-restore": false, "key-backup": false, restoreBootstrapName: false}
+	consumers := map[string]bool{tonContainerName: false, keyRestoreContainerName: false, "key-backup": false, restoreBootstrapName: false}
 	shared := map[string]string{}
 	for _, container := range append(pod.InitContainers, pod.Containers...) {
 		if _, ok := consumers[container.Name]; !ok {
@@ -54,7 +54,7 @@ func TestManagedSecretsUseMemoryInEveryConsumer(t *testing.T) {
 				t.Error("runtime socket/token state under /run must use memory")
 			}
 		}
-		if container.Name == "key-restore" {
+		if container.Name == keyRestoreContainerName {
 			mount := secretMountAt(t, container, "/mnt/ton-work")
 			if mount.Name != tonWorkClaimName {
 				t.Errorf("migration must inspect the raw work volume: %+v", mount)
